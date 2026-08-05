@@ -1,0 +1,48 @@
+diff --git a/src/acc_offload/csrc/launch/acc_offload_launch.h b/src/acc_offload/csrc/launch/acc_offload_launch.h
+index 0000000..0000000 100644
+--- a/src/acc_offload/csrc/launch/acc_offload_launch.h
++++ b/src/acc_offload/csrc/launch/acc_offload_launch.h
+@@ -52,14 +52,12 @@ public:
+                                                uint64_t token_pos_workspace, uint64_t epochs, int64_t num_reqs,
+                                                int64_t topk, int64_t capacity, int64_t max_token, uint8_t devIdx)
+     {
+-        if (pAccOffloadLruCompact == nullptr) {
+-            return OFFLOAD_UNLOAD;
+-        }
+-
+-        pAccOffloadLruCompact(req_ids, last_req_ids, topk_indices, stable_prefix_lens, slot_to_token, lru_slots,
+-                              current_slots, miss_count, miss_tokens, miss_slots, token_mark_workspace,
+-                              token_pos_workspace, epochs, num_reqs, topk, capacity, max_token, devIdx);
+-        return OFFLOAD_OK;
++        // The final default selects Compat SIMT through the same validated
++        // Host wrapper used by the explicit side-by-side SIMT API.
++        return AccOffloadLruCompactSimt(
++            req_ids, last_req_ids, topk_indices, stable_prefix_lens, slot_to_token, lru_slots,
++            current_slots, miss_count, miss_tokens, miss_slots, token_mark_workspace,
++            token_pos_workspace, epochs, num_reqs, topk, capacity, max_token, devIdx, false);
+     }
+ 
+     static inline int32_t AccOffloadComputeLruResidentAddrs(
+@@ -69,15 +67,13 @@ public:
+         int64_t addr_k_base, int64_t addr_v_base, int32_t resident_capacity, int64_t num_reqs, int64_t topk,
+         int64_t max_num_blocks, uint8_t devIdx)
+     {
+-        if (pAccOffloadComputeLruResidentAddrs == nullptr) {
+-            return OFFLOAD_UNLOAD;
+-        }
+-
+-        pAccOffloadComputeLruResidentAddrs(miss_count, miss_tokens, miss_slots, block_table, gvas_buffer, addr_buffer,
+-                                           size_buffer, num_tokens_buffer, block_size, token_size_bytes_k,
+-                                           token_size_bytes_v, gvas_k_base, gvas_v_base, addr_k_base, addr_v_base,
+-                                           resident_capacity, num_reqs, topk, max_num_blocks, devIdx);
+-        return OFFLOAD_OK;
++        // Keep the default pair on Compat semantics and reuse the complete
++        // SIMT argument/UB/address-range validation path.
++        return AccOffloadComputeLruResidentAddrsSimt(
++            miss_count, miss_tokens, miss_slots, block_table, gvas_buffer, addr_buffer,
++            size_buffer, num_tokens_buffer, block_size, token_size_bytes_k, token_size_bytes_v,
++            gvas_k_base, gvas_v_base, addr_k_base, addr_v_base, resident_capacity,
++            num_reqs, topk, max_num_blocks, devIdx, false);
+     }
+ 
+     static inline int32_t AccOffloadLruCompactSimt(

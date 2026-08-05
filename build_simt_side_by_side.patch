@@ -1,0 +1,636 @@
+diff --git a/src/acc_offload/csrc/CMakeLists.txt b/src/acc_offload/csrc/CMakeLists.txt
+index 0000000..0000000 100644
+--- a/src/acc_offload/csrc/CMakeLists.txt
++++ b/src/acc_offload/csrc/CMakeLists.txt
+@@ -29,6 +29,7 @@ file(GLOB_RECURSE ACC_OFFLOAD_SRC
+         ${PROJECT_ACC_OFFLOAD_SRC_BASE}/csrc/*.cpp
+ )
+ list(FILTER ACC_OFFLOAD_SRC EXCLUDE REGEX "${PROJECT_ACC_OFFLOAD_SRC_BASE}/csrc/operators/.*")
++list(FILTER ACC_OFFLOAD_SRC EXCLUDE REGEX "${PROJECT_ACC_OFFLOAD_SRC_BASE}/csrc/generated/.*")
+ list(FILTER ACC_OFFLOAD_SRC EXCLUDE REGEX "${PROJECT_ACC_OFFLOAD_SRC_BASE}/csrc/launch/acc_offload_operators_launch.cpp")
+ list(FILTER ACC_OFFLOAD_SRC EXCLUDE REGEX "${PROJECT_ACC_OFFLOAD_SRC_BASE}/csrc/python_wrapper/.*")
+ 
+diff --git a/script/run_pkg_maker/make_run.sh b/script/run_pkg_maker/make_run.sh
+index 0000000..0000000 100644
+--- a/script/run_pkg_maker/make_run.sh
++++ b/script/run_pkg_maker/make_run.sh
+@@ -79,6 +79,8 @@ cp -r "${PROJECT_DIR}"/src/hybm/csrc/copy_extend ${PKG_DIR}
+ # accoffload extend source (AscendC kernel + torch_npu adapter), compiled at install time
+ mkdir -p ${PKG_DIR}/accoffload_operators
+ cp "${PROJECT_DIR}"/src/acc_offload/csrc/operators/* ${PKG_DIR}/accoffload_operators/
++cp "${PROJECT_DIR}"/src/acc_offload/csrc/generated/acc_offload_lru_compact_simt.* ${PKG_DIR}/accoffload_operators/
++cp "${PROJECT_DIR}"/src/acc_offload/csrc/generated/acc_offload_lru_resident_addrs_simt.* ${PKG_DIR}/accoffload_operators/
+ cp "${PROJECT_DIR}"/src/acc_offload/csrc/launch/acc_offload_operators_launch.cpp ${PKG_DIR}/accoffload_operators/
+ 
+ # memfabric_hybrid wheel package
+diff --git a/script/run_pkg_maker/install.sh b/script/run_pkg_maker/install.sh
+index 0000000..0000000 100644
+--- a/script/run_pkg_maker/install.sh
++++ b/script/run_pkg_maker/install.sh
+@@ -348,8 +348,9 @@ function try_install_extend()
+     # Compile all AscendC operator TUs (sparse_copy + lru_compact + lru_addrs)
+     # into a single kernel shared library. If bisheng cannot link multiple TUs
+     # in one step, fall back to per-TU objects then link.
+     bisheng -x asc acc_offload_sparse_copy.cpp acc_offload_lru_compact.cpp \
+-        acc_offload_lru_resident_addrs.cpp -fPIC -shared -g \
++        acc_offload_lru_resident_addrs.cpp acc_offload_lru_compact_simt.cpp \
++        acc_offload_lru_resident_addrs_simt.cpp -fPIC -shared -g \
+         -o libmf_hybm_accoffload_kernel.so ${cce_param}
+     if [ $? -ne 0 ]; then
+         print "INFO" "bisheng multi-TU compile failed, trying per-TU objects + link."
+@@ -356,9 +357,14 @@ function try_install_extend()
+         bisheng -x asc acc_offload_sparse_copy.cpp -fPIC -c -g -o acc_offload_sparse_copy.o ${cce_param} && \
+         bisheng -x asc acc_offload_lru_compact.cpp -fPIC -c -g -o acc_offload_lru_compact.o ${cce_param} && \
+         bisheng -x asc acc_offload_lru_resident_addrs.cpp -fPIC -c -g -o acc_offload_lru_resident_addrs.o ${cce_param} && \
++        bisheng -x asc acc_offload_lru_compact_simt.cpp -fPIC -c -g -o acc_offload_lru_compact_simt.o ${cce_param} && \
++        bisheng -x asc acc_offload_lru_resident_addrs_simt.cpp -fPIC -c -g \
++            -o acc_offload_lru_resident_addrs_simt.o ${cce_param} && \
+         bisheng -shared -fPIC -g -o libmf_hybm_accoffload_kernel.so \
+-            acc_offload_sparse_copy.o acc_offload_lru_compact.o acc_offload_lru_resident_addrs.o
+-        rm -f acc_offload_sparse_copy.o acc_offload_lru_compact.o acc_offload_lru_resident_addrs.o
++            acc_offload_sparse_copy.o acc_offload_lru_compact.o acc_offload_lru_resident_addrs.o \
++            acc_offload_lru_compact_simt.o acc_offload_lru_resident_addrs_simt.o
++        rm -f acc_offload_sparse_copy.o acc_offload_lru_compact.o acc_offload_lru_resident_addrs.o \
++            acc_offload_lru_compact_simt.o acc_offload_lru_resident_addrs_simt.o
+     fi
+     if [ $? -ne 0 ]; then
+         print "WARNING" "bisheng compile accoffload kernel TUs failed."
+@@ -422,6 +428,7 @@ function try_install_extend()
+ 
+     \cp libmf_hybm_accoffload.so libmf_hybm_accoffload_kernel.so ${install_dir}//${pkg_arch}-${os1}/lib64
+     rm -f libmf_hybm_accoffload.so libmf_hybm_accoffload_kernel.so acc_offload_operators_launch.o \
+-        acc_offload_sparse_copy.o acc_offload_lru_compact.o acc_offload_lru_resident_addrs.o
++        acc_offload_sparse_copy.o acc_offload_lru_compact.o acc_offload_lru_resident_addrs.o \
++        acc_offload_lru_compact_simt.o acc_offload_lru_resident_addrs_simt.o
+     print "INFO" "install accoffload extend lib success"
+ }
+--- a/src/acc_offload/csrc/launch/acc_offload_launch.h
++++ b/src/acc_offload/csrc/launch/acc_offload_launch.h
+@@ -12,6 +12,7 @@
+ #ifndef MEMFABRIC_HYBRID_ACC_OFFLOAD_LAUNCH_H
+ #define MEMFABRIC_HYBRID_ACC_OFFLOAD_LAUNCH_H
+ 
++#include <limits>
+ #include <mutex>
+ #include "acc_offload_define.h"
+ 
+@@ -79,7 +80,145 @@
+         return OFFLOAD_OK;
+     }
+ 
++    static inline int32_t AccOffloadLruCompactSimt(
++        uint64_t req_ids, uint64_t last_req_ids, uint64_t topk_indices, uint64_t stable_prefix_lens,
++        uint64_t slot_to_token, uint64_t lru_slots, uint64_t current_slots, uint64_t miss_count,
++        uint64_t miss_tokens, uint64_t miss_slots, uint64_t token_mark_workspace,
++        uint64_t token_pos_workspace, uint64_t epochs, int64_t num_reqs, int64_t topk,
++        int64_t capacity, int64_t max_token, uint8_t devIdx, bool strict = false)
++    {
++        auto fn = strict ? pAccOffloadLruCompactSimtStrict : pAccOffloadLruCompactSimt;
++        if (fn == nullptr) {
++            return OFFLOAD_UNLOAD;
++        }
++        if (!ValidateLruCompactSimtArgs(token_mark_workspace, token_pos_workspace,
++                                        num_reqs, topk, capacity, max_token)) {
++            OFFLOAD_LOG_ERROR("invalid SIMT LRU compact dimensions");
++            return OFFLOAD_ERROR;
++        }
++        fn(req_ids, last_req_ids, topk_indices, stable_prefix_lens, slot_to_token, lru_slots,
++           current_slots, miss_count, miss_tokens, miss_slots, token_mark_workspace,
++           token_pos_workspace, epochs, num_reqs, topk, capacity, max_token, devIdx);
++        return OFFLOAD_OK;
++    }
++
++    static inline int32_t AccOffloadComputeLruResidentAddrsSimt(
++        uint64_t miss_count, uint64_t miss_tokens, uint64_t miss_slots, uint64_t block_table,
++        uint64_t gvas_buffer, uint64_t addr_buffer, uint64_t size_buffer, uint64_t num_tokens_buffer,
++        int32_t block_size, int32_t token_size_bytes_k, int32_t token_size_bytes_v,
++        int64_t gvas_k_base, int64_t gvas_v_base, int64_t addr_k_base, int64_t addr_v_base,
++        int32_t resident_capacity, int64_t num_reqs, int64_t topk, int64_t max_num_blocks,
++        uint8_t devIdx, bool strict = false)
++    {
++        auto fn = strict ? pAccOffloadComputeLruResidentAddrsSimtStrict :
++                           pAccOffloadComputeLruResidentAddrsSimt;
++        if (fn == nullptr) {
++            return OFFLOAD_UNLOAD;
++        }
++        if (!ValidateLruResidentAddrsSimtArgs(block_size, token_size_bytes_k, token_size_bytes_v,
++                                              gvas_k_base, gvas_v_base, addr_k_base, addr_v_base,
++                                              resident_capacity, num_reqs, topk, max_num_blocks)) {
++            OFFLOAD_LOG_ERROR("invalid SIMT LRU resident-address parameters");
++            return OFFLOAD_ERROR;
++        }
++        fn(miss_count, miss_tokens, miss_slots, block_table, gvas_buffer, addr_buffer,
++           size_buffer, num_tokens_buffer, block_size, token_size_bytes_k, token_size_bytes_v,
++           gvas_k_base, gvas_v_base, addr_k_base, addr_v_base, resident_capacity,
++           num_reqs, topk, max_num_blocks, devIdx);
++        return OFFLOAD_OK;
++    }
++
+ private:
++    static inline bool MulFitsInt64(int64_t lhs, int64_t rhs)
++    {
++        return lhs == 0 || rhs <= std::numeric_limits<int64_t>::max() / lhs;
++    }
++
++    static inline uint64_t Align32(uint64_t bytes)
++    {
++        return (bytes + 31U) & ~uint64_t{31U};
++    }
++
++    static inline bool ValidateLruCompactSimtArgs(uint64_t tokenMarkWorkspace,
++                                                   uint64_t tokenPosWorkspace, int64_t numReqs,
++                                                   int64_t topk, int64_t capacity, int64_t maxToken)
++    {
++        constexpr uint64_t simtAvailableUbBytes = 216U * 1024U;
++        constexpr uint64_t a5CacheLineBytes = 64U;
++        constexpr int64_t int32ValuesPerCacheLine =
++            static_cast<int64_t>(a5CacheLineBytes / sizeof(int32_t));
++        if (numReqs < 0 || topk < 0 || capacity < 0 || maxToken < 0 ||
++            topk > std::numeric_limits<int32_t>::max() ||
++            capacity > std::numeric_limits<int32_t>::max() ||
++            maxToken > std::numeric_limits<int32_t>::max()) {
++            return false;
++        }
++        // SIMT writes each per-core token workspace through private DCache.
++        // Isolate every writable slice so two AIV cores never dirty the same
++        // cache line. Keep the old [8][max_token] allocation contract.
++        if ((tokenMarkWorkspace % a5CacheLineBytes) != 0 ||
++            (tokenPosWorkspace % a5CacheLineBytes) != 0 ||
++            (maxToken % int32ValuesPerCacheLine) != 0) {
++            return false;
++        }
++        if (!MulFitsInt64(numReqs, topk) || !MulFitsInt64(numReqs, capacity) ||
++            !MulFitsInt64(8, maxToken)) {
++            return false;
++        }
++        uint64_t topkBytes = Align32(static_cast<uint64_t>(topk > 0 ? topk : 1) * sizeof(int32_t));
++        uint64_t capacityBytes = Align32(static_cast<uint64_t>(capacity > 0 ? capacity : 1) * sizeof(int32_t));
++        uint64_t ubBytes = 6U * topkBytes + 4U * capacityBytes + 3U * 32U;
++        return ubBytes <= simtAvailableUbBytes;
++    }
++
++    static inline bool AddressRangeFits(int64_t base, __int128 minOffset, __int128 maxOffset)
++    {
++        __int128 minValue = static_cast<__int128>(base) + minOffset;
++        __int128 maxValue = static_cast<__int128>(base) + maxOffset;
++        return minValue >= std::numeric_limits<int64_t>::min() &&
++               maxValue <= std::numeric_limits<int64_t>::max();
++    }
++
++    static inline bool ValidateLruResidentAddrsSimtArgs(
++        int32_t blockSize, int32_t tokenBytesK, int32_t tokenBytesV,
++        int64_t gvasKBase, int64_t gvasVBase, int64_t addrKBase, int64_t addrVBase,
++        int32_t residentCapacity, int64_t numReqs, int64_t topk, int64_t maxNumBlocks)
++    {
++        constexpr uint64_t simtAvailableUbBytes = 216U * 1024U;
++        if (blockSize <= 0 || tokenBytesK <= 0 || tokenBytesV <= 0 || residentCapacity < 0 ||
++            numReqs < 0 || topk < 0 || maxNumBlocks < 0 ||
++            topk > std::numeric_limits<int32_t>::max() ||
++            maxNumBlocks > std::numeric_limits<int32_t>::max() ||
++            static_cast<uint64_t>(numReqs) >
++                std::numeric_limits<uint32_t>::max() / sizeof(int64_t) ||
++            !MulFitsInt64(numReqs, topk) || !MulFitsInt64(numReqs, maxNumBlocks) ||
++            !MulFitsInt64(numReqs, residentCapacity)) {
++            return false;
++        }
++        __int128 descriptors = static_cast<__int128>(numReqs) * topk * 2;
++        if (descriptors > std::numeric_limits<int32_t>::max()) {
++            return false;
++        }
++        uint64_t countBytes = Align32(static_cast<uint64_t>(numReqs > 0 ? numReqs : 1) * sizeof(int32_t));
++        uint64_t startBytes = Align32(static_cast<uint64_t>(numReqs > 0 ? numReqs : 1) * sizeof(int64_t));
++        if (countBytes + startBytes + 2U * 32U > simtAvailableUbBytes) {
++            return false;
++        }
++
++        auto checkGvas = [blockSize](int64_t base, int32_t tokenBytes) {
++            __int128 blockBytes = static_cast<__int128>(blockSize) * tokenBytes;
++            __int128 minOffset = static_cast<__int128>(std::numeric_limits<int32_t>::min()) * blockBytes;
++            __int128 maxOffset = static_cast<__int128>(std::numeric_limits<int32_t>::max()) * blockBytes +
++                                 static_cast<__int128>(blockSize - 1) * tokenBytes;
++            return AddressRangeFits(base, minOffset, maxOffset);
++        };
++        __int128 maxResident = numReqs == 0 || residentCapacity == 0 ? 0 :
++                               static_cast<__int128>(numReqs) * residentCapacity - 1;
++        return checkGvas(gvasKBase, tokenBytesK) && checkGvas(gvasVBase, tokenBytesV) &&
++               AddressRangeFits(addrKBase, 0, maxResident * tokenBytesK) &&
++               AddressRangeFits(addrVBase, 0, maxResident * tokenBytesV);
++    }
++
+     static std::mutex gMutex;
+     static bool gLoaded;
+     static void *libHandle;
+@@ -88,6 +214,10 @@
+     static AccOffloadSparseCopyFunc pAccOffloadSparseCopy;
+     static AccOffloadLruCompactFunc pAccOffloadLruCompact;
+     static AccOffloadComputeLruResidentAddrsFunc pAccOffloadComputeLruResidentAddrs;
++    static AccOffloadLruCompactFunc pAccOffloadLruCompactSimt;
++    static AccOffloadLruCompactFunc pAccOffloadLruCompactSimtStrict;
++    static AccOffloadComputeLruResidentAddrsFunc pAccOffloadComputeLruResidentAddrsSimt;
++    static AccOffloadComputeLruResidentAddrsFunc pAccOffloadComputeLruResidentAddrsSimtStrict;
+ };
+ 
+ } // namespace offload
+--- a/src/acc_offload/csrc/launch/acc_offload_launch.cpp
++++ b/src/acc_offload/csrc/launch/acc_offload_launch.cpp
+@@ -24,6 +24,10 @@
+ AccOffloadSparseCopyFunc AccOffloadLaunchApi::pAccOffloadSparseCopy = nullptr;
+ AccOffloadLruCompactFunc AccOffloadLaunchApi::pAccOffloadLruCompact = nullptr;
+ AccOffloadComputeLruResidentAddrsFunc AccOffloadLaunchApi::pAccOffloadComputeLruResidentAddrs = nullptr;
++AccOffloadLruCompactFunc AccOffloadLaunchApi::pAccOffloadLruCompactSimt = nullptr;
++AccOffloadLruCompactFunc AccOffloadLaunchApi::pAccOffloadLruCompactSimtStrict = nullptr;
++AccOffloadComputeLruResidentAddrsFunc AccOffloadLaunchApi::pAccOffloadComputeLruResidentAddrsSimt = nullptr;
++AccOffloadComputeLruResidentAddrsFunc AccOffloadLaunchApi::pAccOffloadComputeLruResidentAddrsSimtStrict = nullptr;
+ 
+ int32_t AccOffloadLaunchApi::TryLoadLibrary()
+ {
+@@ -59,6 +63,14 @@
+     DL_LOAD_SYM_OPTIONAL(pAccOffloadLruCompact, AccOffloadLruCompactFunc, libHandle, "AccOffloadLruCompact");
+     DL_LOAD_SYM_OPTIONAL(pAccOffloadComputeLruResidentAddrs, AccOffloadComputeLruResidentAddrsFunc, libHandle,
+                          "AccOffloadComputeLruResidentAddrs");
++    DL_LOAD_SYM_OPTIONAL(pAccOffloadLruCompactSimt, AccOffloadLruCompactFunc, libHandle,
++                         "AccOffloadLruCompactSimt");
++    DL_LOAD_SYM_OPTIONAL(pAccOffloadLruCompactSimtStrict, AccOffloadLruCompactFunc, libHandle,
++                         "AccOffloadLruCompactSimtStrict");
++    DL_LOAD_SYM_OPTIONAL(pAccOffloadComputeLruResidentAddrsSimt, AccOffloadComputeLruResidentAddrsFunc, libHandle,
++                         "AccOffloadComputeLruResidentAddrsSimt");
++    DL_LOAD_SYM_OPTIONAL(pAccOffloadComputeLruResidentAddrsSimtStrict, AccOffloadComputeLruResidentAddrsFunc,
++                         libHandle, "AccOffloadComputeLruResidentAddrsSimtStrict");
+ 
+     gLoaded = true;
+     return OFFLOAD_OK;
+@@ -74,6 +86,10 @@
+     pAccOffloadSparseCopy = nullptr;
+     pAccOffloadLruCompact = nullptr;
+     pAccOffloadComputeLruResidentAddrs = nullptr;
++    pAccOffloadLruCompactSimt = nullptr;
++    pAccOffloadLruCompactSimtStrict = nullptr;
++    pAccOffloadComputeLruResidentAddrsSimt = nullptr;
++    pAccOffloadComputeLruResidentAddrsSimtStrict = nullptr;
+ 
+     if (libHandle != nullptr) {
+         dlclose(libHandle);
+--- a/src/acc_offload/csrc/launch/acc_offload_operators_launch.cpp
++++ b/src/acc_offload/csrc/launch/acc_offload_operators_launch.cpp
+@@ -78,4 +78,86 @@
+ 
+     at_npu::native::OpCommand::RunOpApiV2("acc_offload_lru_resident_addrs", callback);
+ }
+-}
+\ No newline at end of file
++
++void AccOffloadLruCompactSimt(uint64_t req_ids, uint64_t last_req_ids, uint64_t topk_indices,
++                              uint64_t stable_prefix_lens, uint64_t slot_to_token, uint64_t lru_slots,
++                              uint64_t current_slots, uint64_t miss_count, uint64_t miss_tokens,
++                              uint64_t miss_slots, uint64_t token_mark_workspace,
++                              uint64_t token_pos_workspace, uint64_t epochs, int64_t num_reqs,
++                              int64_t topk, int64_t capacity, int64_t max_token, uint8_t devIdx)
++{
++    c10_npu::OptionalNPUGuard npuGuard;
++    npuGuard.set_index(devIdx);
++    void *npuStream = c10_npu::getCurrentNPUStream(devIdx).stream(false);
++    auto callback = [=]() -> int {
++        OffloadOpsLruCompactSimt(req_ids, last_req_ids, topk_indices, stable_prefix_lens,
++                                 slot_to_token, lru_slots, current_slots, miss_count, miss_tokens,
++                                 miss_slots, token_mark_workspace, token_pos_workspace, epochs,
++                                 num_reqs, topk, capacity, max_token, npuStream);
++        return 0;
++    };
++    at_npu::native::OpCommand::RunOpApiV2("acc_offload_lru_compact_simt", callback);
++}
++
++void AccOffloadLruCompactSimtStrict(uint64_t req_ids, uint64_t last_req_ids, uint64_t topk_indices,
++                                    uint64_t stable_prefix_lens, uint64_t slot_to_token, uint64_t lru_slots,
++                                    uint64_t current_slots, uint64_t miss_count, uint64_t miss_tokens,
++                                    uint64_t miss_slots, uint64_t token_mark_workspace,
++                                    uint64_t token_pos_workspace, uint64_t epochs, int64_t num_reqs,
++                                    int64_t topk, int64_t capacity, int64_t max_token, uint8_t devIdx)
++{
++    c10_npu::OptionalNPUGuard npuGuard;
++    npuGuard.set_index(devIdx);
++    void *npuStream = c10_npu::getCurrentNPUStream(devIdx).stream(false);
++    auto callback = [=]() -> int {
++        OffloadOpsLruCompactSimtStrict(req_ids, last_req_ids, topk_indices, stable_prefix_lens,
++                                       slot_to_token, lru_slots, current_slots, miss_count, miss_tokens,
++                                       miss_slots, token_mark_workspace, token_pos_workspace, epochs,
++                                       num_reqs, topk, capacity, max_token, npuStream);
++        return 0;
++    };
++    at_npu::native::OpCommand::RunOpApiV2("acc_offload_lru_compact_simt_strict", callback);
++}
++
++void AccOffloadComputeLruResidentAddrsSimt(
++    uint64_t miss_count, uint64_t miss_tokens, uint64_t miss_slots, uint64_t block_table,
++    uint64_t gvas_buffer, uint64_t addr_buffer, uint64_t size_buffer, uint64_t num_tokens_buffer,
++    int32_t block_size, int32_t token_size_bytes_k, int32_t token_size_bytes_v,
++    int64_t gvas_k_base, int64_t gvas_v_base, int64_t addr_k_base, int64_t addr_v_base,
++    int32_t resident_capacity, int64_t num_reqs, int64_t topk, int64_t max_num_blocks, uint8_t devIdx)
++{
++    c10_npu::OptionalNPUGuard npuGuard;
++    npuGuard.set_index(devIdx);
++    void *npuStream = c10_npu::getCurrentNPUStream(devIdx).stream(false);
++    auto callback = [=]() -> int {
++        OffloadOpsComputeLruResidentAddrsSimt(
++            miss_count, miss_tokens, miss_slots, block_table, gvas_buffer, addr_buffer,
++            size_buffer, num_tokens_buffer, block_size, token_size_bytes_k, token_size_bytes_v,
++            gvas_k_base, gvas_v_base, addr_k_base, addr_v_base, resident_capacity,
++            num_reqs, topk, max_num_blocks, npuStream);
++        return 0;
++    };
++    at_npu::native::OpCommand::RunOpApiV2("acc_offload_lru_resident_addrs_simt", callback);
++}
++
++void AccOffloadComputeLruResidentAddrsSimtStrict(
++    uint64_t miss_count, uint64_t miss_tokens, uint64_t miss_slots, uint64_t block_table,
++    uint64_t gvas_buffer, uint64_t addr_buffer, uint64_t size_buffer, uint64_t num_tokens_buffer,
++    int32_t block_size, int32_t token_size_bytes_k, int32_t token_size_bytes_v,
++    int64_t gvas_k_base, int64_t gvas_v_base, int64_t addr_k_base, int64_t addr_v_base,
++    int32_t resident_capacity, int64_t num_reqs, int64_t topk, int64_t max_num_blocks, uint8_t devIdx)
++{
++    c10_npu::OptionalNPUGuard npuGuard;
++    npuGuard.set_index(devIdx);
++    void *npuStream = c10_npu::getCurrentNPUStream(devIdx).stream(false);
++    auto callback = [=]() -> int {
++        OffloadOpsComputeLruResidentAddrsSimtStrict(
++            miss_count, miss_tokens, miss_slots, block_table, gvas_buffer, addr_buffer,
++            size_buffer, num_tokens_buffer, block_size, token_size_bytes_k, token_size_bytes_v,
++            gvas_k_base, gvas_v_base, addr_k_base, addr_v_base, resident_capacity,
++            num_reqs, topk, max_num_blocks, npuStream);
++        return 0;
++    };
++    at_npu::native::OpCommand::RunOpApiV2("acc_offload_lru_resident_addrs_simt_strict", callback);
++}
++}
+--- a/src/acc_offload/include/host/acc_offload.h
++++ b/src/acc_offload/include/host/acc_offload.h
+@@ -154,6 +154,36 @@
+                                            int64_t addr_v_base, int32_t resident_capacity, int64_t num_reqs,
+                                            int64_t topk, int64_t max_num_blocks, uint16_t deviceId);
+ 
++int32_t offload_lru_resident_compact_simt(
++    uint64_t req_ids, uint64_t last_req_ids, uint64_t topk_indices, uint64_t stable_prefix_lens,
++    uint64_t slot_to_token, uint64_t lru_slots, uint64_t current_slots, uint64_t miss_count,
++    uint64_t miss_tokens, uint64_t miss_slots, uint64_t token_mark_workspace,
++    uint64_t token_pos_workspace, uint64_t epochs, int64_t num_reqs, int64_t topk,
++    int64_t capacity, int64_t max_token, uint16_t deviceId);
++
++int32_t offload_lru_resident_compact_simt_strict(
++    uint64_t req_ids, uint64_t last_req_ids, uint64_t topk_indices, uint64_t stable_prefix_lens,
++    uint64_t slot_to_token, uint64_t lru_slots, uint64_t current_slots, uint64_t miss_count,
++    uint64_t miss_tokens, uint64_t miss_slots, uint64_t token_mark_workspace,
++    uint64_t token_pos_workspace, uint64_t epochs, int64_t num_reqs, int64_t topk,
++    int64_t capacity, int64_t max_token, uint16_t deviceId);
++
++int32_t offload_compute_lru_resident_addrs_simt(
++    uint64_t miss_count, uint64_t miss_tokens, uint64_t miss_slots, uint64_t block_table,
++    uint64_t gvas_buffer, uint64_t addr_buffer, uint64_t size_buffer, uint64_t num_tokens_buffer,
++    int32_t block_size, int32_t token_size_bytes_k, int32_t token_size_bytes_v,
++    int64_t gvas_k_base, int64_t gvas_v_base, int64_t addr_k_base, int64_t addr_v_base,
++    int32_t resident_capacity, int64_t num_reqs, int64_t topk, int64_t max_num_blocks,
++    uint16_t deviceId);
++
++int32_t offload_compute_lru_resident_addrs_simt_strict(
++    uint64_t miss_count, uint64_t miss_tokens, uint64_t miss_slots, uint64_t block_table,
++    uint64_t gvas_buffer, uint64_t addr_buffer, uint64_t size_buffer, uint64_t num_tokens_buffer,
++    int32_t block_size, int32_t token_size_bytes_k, int32_t token_size_bytes_v,
++    int64_t gvas_k_base, int64_t gvas_v_base, int64_t addr_k_base, int64_t addr_v_base,
++    int32_t resident_capacity, int64_t num_reqs, int64_t topk, int64_t max_num_blocks,
++    uint16_t deviceId);
++
+ #ifdef __cplusplus
+ }
+ #endif
+--- a/src/acc_offload/csrc/acc_offload.cpp
++++ b/src/acc_offload/csrc/acc_offload.cpp
+@@ -12,6 +12,7 @@
+ #include "acc_offload.h"
+ #include "acc_offload_entry_manager.h"
+ #include "acc_offload_define.h"
++#include "acc_offload_launch.h"
+ 
+ using namespace ock::offload;
+ 
+@@ -84,3 +85,61 @@
+         block_size, token_size_bytes_k, token_size_bytes_v, gvas_k_base, gvas_v_base, addr_k_base, addr_v_base,
+         resident_capacity, num_reqs, topk, max_num_blocks, static_cast<uint8_t>(deviceId));
+ }
++
++OFFLOAD_API int32_t offload_lru_resident_compact_simt(
++    uint64_t req_ids, uint64_t last_req_ids, uint64_t topk_indices, uint64_t stable_prefix_lens,
++    uint64_t slot_to_token, uint64_t lru_slots, uint64_t current_slots, uint64_t miss_count,
++    uint64_t miss_tokens, uint64_t miss_slots, uint64_t token_mark_workspace,
++    uint64_t token_pos_workspace, uint64_t epochs, int64_t num_reqs, int64_t topk,
++    int64_t capacity, int64_t max_token, uint16_t deviceId)
++{
++    return AccOffloadLaunchApi::AccOffloadLruCompactSimt(
++        req_ids, last_req_ids, topk_indices, stable_prefix_lens, slot_to_token, lru_slots,
++        current_slots, miss_count, miss_tokens, miss_slots, token_mark_workspace,
++        token_pos_workspace, epochs, num_reqs, topk, capacity, max_token,
++        static_cast<uint8_t>(deviceId));
++}
++
++OFFLOAD_API int32_t offload_lru_resident_compact_simt_strict(
++    uint64_t req_ids, uint64_t last_req_ids, uint64_t topk_indices, uint64_t stable_prefix_lens,
++    uint64_t slot_to_token, uint64_t lru_slots, uint64_t current_slots, uint64_t miss_count,
++    uint64_t miss_tokens, uint64_t miss_slots, uint64_t token_mark_workspace,
++    uint64_t token_pos_workspace, uint64_t epochs, int64_t num_reqs, int64_t topk,
++    int64_t capacity, int64_t max_token, uint16_t deviceId)
++{
++    return AccOffloadLaunchApi::AccOffloadLruCompactSimt(
++        req_ids, last_req_ids, topk_indices, stable_prefix_lens, slot_to_token, lru_slots,
++        current_slots, miss_count, miss_tokens, miss_slots, token_mark_workspace,
++        token_pos_workspace, epochs, num_reqs, topk, capacity, max_token,
++        static_cast<uint8_t>(deviceId), true);
++}
++
++OFFLOAD_API int32_t offload_compute_lru_resident_addrs_simt(
++    uint64_t miss_count, uint64_t miss_tokens, uint64_t miss_slots, uint64_t block_table,
++    uint64_t gvas_buffer, uint64_t addr_buffer, uint64_t size_buffer, uint64_t num_tokens_buffer,
++    int32_t block_size, int32_t token_size_bytes_k, int32_t token_size_bytes_v,
++    int64_t gvas_k_base, int64_t gvas_v_base, int64_t addr_k_base, int64_t addr_v_base,
++    int32_t resident_capacity, int64_t num_reqs, int64_t topk, int64_t max_num_blocks,
++    uint16_t deviceId)
++{
++    return AccOffloadLaunchApi::AccOffloadComputeLruResidentAddrsSimt(
++        miss_count, miss_tokens, miss_slots, block_table, gvas_buffer, addr_buffer,
++        size_buffer, num_tokens_buffer, block_size, token_size_bytes_k, token_size_bytes_v,
++        gvas_k_base, gvas_v_base, addr_k_base, addr_v_base, resident_capacity,
++        num_reqs, topk, max_num_blocks, static_cast<uint8_t>(deviceId));
++}
++
++OFFLOAD_API int32_t offload_compute_lru_resident_addrs_simt_strict(
++    uint64_t miss_count, uint64_t miss_tokens, uint64_t miss_slots, uint64_t block_table,
++    uint64_t gvas_buffer, uint64_t addr_buffer, uint64_t size_buffer, uint64_t num_tokens_buffer,
++    int32_t block_size, int32_t token_size_bytes_k, int32_t token_size_bytes_v,
++    int64_t gvas_k_base, int64_t gvas_v_base, int64_t addr_k_base, int64_t addr_v_base,
++    int32_t resident_capacity, int64_t num_reqs, int64_t topk, int64_t max_num_blocks,
++    uint16_t deviceId)
++{
++    return AccOffloadLaunchApi::AccOffloadComputeLruResidentAddrsSimt(
++        miss_count, miss_tokens, miss_slots, block_table, gvas_buffer, addr_buffer,
++        size_buffer, num_tokens_buffer, block_size, token_size_bytes_k, token_size_bytes_v,
++        gvas_k_base, gvas_v_base, addr_k_base, addr_v_base, resident_capacity,
++        num_reqs, topk, max_num_blocks, static_cast<uint8_t>(deviceId), true);
++}
+--- a/src/acc_offload/csrc/python_wrapper/pymf_acc_offload.cpp
++++ b/src/acc_offload/csrc/python_wrapper/pymf_acc_offload.cpp
+@@ -70,6 +70,40 @@
+           py::arg("token_size_bytes_k"), py::arg("token_size_bytes_v"), py::arg("gvas_k_base"),
+           py::arg("gvas_v_base"), py::arg("addr_k_base"), py::arg("addr_v_base"), py::arg("resident_capacity"),
+           py::arg("num_reqs"), py::arg("topk"), py::arg("max_num_blocks"), py::arg("deviceId"));
++
++    m.def("lru_resident_compact_simt", &offload_lru_resident_compact_simt,
++          py::call_guard<py::gil_scoped_release>(), py::arg("req_ids"), py::arg("last_req_ids"),
++          py::arg("topk_indices"), py::arg("stable_prefix_lens"), py::arg("slot_to_token"),
++          py::arg("lru_slots"), py::arg("current_slots"), py::arg("miss_count"),
++          py::arg("miss_tokens"), py::arg("miss_slots"), py::arg("token_mark_workspace"),
++          py::arg("token_pos_workspace"), py::arg("epochs"), py::arg("num_reqs"),
++          py::arg("topk"), py::arg("capacity"), py::arg("max_token"), py::arg("deviceId"));
++
++    m.def("lru_resident_compact_simt_strict", &offload_lru_resident_compact_simt_strict,
++          py::call_guard<py::gil_scoped_release>(), py::arg("req_ids"), py::arg("last_req_ids"),
++          py::arg("topk_indices"), py::arg("stable_prefix_lens"), py::arg("slot_to_token"),
++          py::arg("lru_slots"), py::arg("current_slots"), py::arg("miss_count"),
++          py::arg("miss_tokens"), py::arg("miss_slots"), py::arg("token_mark_workspace"),
++          py::arg("token_pos_workspace"), py::arg("epochs"), py::arg("num_reqs"),
++          py::arg("topk"), py::arg("capacity"), py::arg("max_token"), py::arg("deviceId"));
++
++    m.def("compute_lru_resident_addrs_simt", &offload_compute_lru_resident_addrs_simt,
++          py::call_guard<py::gil_scoped_release>(), py::arg("miss_count"), py::arg("miss_tokens"),
++          py::arg("miss_slots"), py::arg("block_table"), py::arg("gvas_buffer"),
++          py::arg("addr_buffer"), py::arg("size_buffer"), py::arg("num_tokens_buffer"),
++          py::arg("block_size"), py::arg("token_size_bytes_k"), py::arg("token_size_bytes_v"),
++          py::arg("gvas_k_base"), py::arg("gvas_v_base"), py::arg("addr_k_base"),
++          py::arg("addr_v_base"), py::arg("resident_capacity"), py::arg("num_reqs"),
++          py::arg("topk"), py::arg("max_num_blocks"), py::arg("deviceId"));
++
++    m.def("compute_lru_resident_addrs_simt_strict", &offload_compute_lru_resident_addrs_simt_strict,
++          py::call_guard<py::gil_scoped_release>(), py::arg("miss_count"), py::arg("miss_tokens"),
++          py::arg("miss_slots"), py::arg("block_table"), py::arg("gvas_buffer"),
++          py::arg("addr_buffer"), py::arg("size_buffer"), py::arg("num_tokens_buffer"),
++          py::arg("block_size"), py::arg("token_size_bytes_k"), py::arg("token_size_bytes_v"),
++          py::arg("gvas_k_base"), py::arg("gvas_v_base"), py::arg("addr_k_base"),
++          py::arg("addr_v_base"), py::arg("resident_capacity"), py::arg("num_reqs"),
++          py::arg("topk"), py::arg("max_num_blocks"), py::arg("deviceId"));
+ }
+ 
+ PYBIND11_MODULE(_pymf_acc_offload, m)
+--- a/src/smem/python/memfabric_hybrid/memfabric_hybrid/mf_acc_offload.py
++++ b/src/smem/python/memfabric_hybrid/memfabric_hybrid/mf_acc_offload.py
+@@ -17,6 +17,10 @@
+ sparse_copy_impl = offload.sparse_copy
+ lru_resident_compact_impl = offload.lru_resident_compact
+ compute_lru_resident_addrs_impl = offload.compute_lru_resident_addrs
++lru_resident_compact_simt_impl = offload.lru_resident_compact_simt
++lru_resident_compact_simt_strict_impl = offload.lru_resident_compact_simt_strict
++compute_lru_resident_addrs_simt_impl = offload.compute_lru_resident_addrs_simt
++compute_lru_resident_addrs_simt_strict_impl = offload.compute_lru_resident_addrs_simt_strict
+ 
+ 
+ def empty(sizes, dtype=None, pin_memory=False):
+@@ -58,4 +62,74 @@
+         miss_count.data_ptr(), miss_tokens.data_ptr(), miss_slots.data_ptr(), block_table.data_ptr(),
+         gvas_buffer.data_ptr(), addr_buffer.data_ptr(), size_buffer.data_ptr(), num_tokens_buffer.data_ptr(),
+         block_size, token_size_bytes_k, token_size_bytes_v, gvas_k_base, gvas_v_base, addr_k_base, addr_v_base,
+-        resident_capacity, num_reqs, topk, max_num_blocks, deviceId.index)
+\ No newline at end of file
++        resident_capacity, num_reqs, topk, max_num_blocks, deviceId.index)
++
++
++def _lru_resident_compact_with_impl(impl, req_ids, last_req_ids, topk_indices, stable_prefix_lens,
++                                    slot_to_token, lru_slots, current_slots, miss_count, miss_tokens,
++                                    miss_slots, token_mark_workspace, token_pos_workspace, epochs,
++                                    num_reqs, topk, capacity, max_token, deviceId):
++    return impl(
++        req_ids.data_ptr(), last_req_ids.data_ptr(), topk_indices.data_ptr(),
++        stable_prefix_lens.data_ptr(), slot_to_token.data_ptr(), lru_slots.data_ptr(),
++        current_slots.data_ptr(), miss_count.data_ptr(), miss_tokens.data_ptr(), miss_slots.data_ptr(),
++        token_mark_workspace.data_ptr(), token_pos_workspace.data_ptr(), epochs.data_ptr(),
++        num_reqs, topk, capacity, max_token, deviceId.index)
++
++
++def lru_resident_compact_simt(req_ids, last_req_ids, topk_indices, stable_prefix_lens,
++                              slot_to_token, lru_slots, current_slots, miss_count, miss_tokens,
++                              miss_slots, token_mark_workspace, token_pos_workspace, epochs,
++                              num_reqs, topk, capacity, max_token, deviceId):
++    return _lru_resident_compact_with_impl(
++        lru_resident_compact_simt_impl, req_ids, last_req_ids, topk_indices, stable_prefix_lens,
++        slot_to_token, lru_slots, current_slots, miss_count, miss_tokens, miss_slots,
++        token_mark_workspace, token_pos_workspace, epochs, num_reqs, topk, capacity,
++        max_token, deviceId)
++
++
++def lru_resident_compact_simt_strict(req_ids, last_req_ids, topk_indices, stable_prefix_lens,
++                                     slot_to_token, lru_slots, current_slots, miss_count, miss_tokens,
++                                     miss_slots, token_mark_workspace, token_pos_workspace, epochs,
++                                     num_reqs, topk, capacity, max_token, deviceId):
++    return _lru_resident_compact_with_impl(
++        lru_resident_compact_simt_strict_impl, req_ids, last_req_ids, topk_indices,
++        stable_prefix_lens, slot_to_token, lru_slots, current_slots, miss_count, miss_tokens,
++        miss_slots, token_mark_workspace, token_pos_workspace, epochs, num_reqs, topk,
++        capacity, max_token, deviceId)
++
++
++def _compute_lru_resident_addrs_with_impl(
++        impl, miss_count, miss_tokens, miss_slots, block_table, gvas_buffer, addr_buffer,
++        size_buffer, num_tokens_buffer, block_size, token_size_bytes_k, token_size_bytes_v,
++        gvas_k_base, gvas_v_base, addr_k_base, addr_v_base, resident_capacity, num_reqs,
++        topk, max_num_blocks, deviceId):
++    return impl(
++        miss_count.data_ptr(), miss_tokens.data_ptr(), miss_slots.data_ptr(), block_table.data_ptr(),
++        gvas_buffer.data_ptr(), addr_buffer.data_ptr(), size_buffer.data_ptr(), num_tokens_buffer.data_ptr(),
++        block_size, token_size_bytes_k, token_size_bytes_v, gvas_k_base, gvas_v_base,
++        addr_k_base, addr_v_base, resident_capacity, num_reqs, topk, max_num_blocks, deviceId.index)
++
++
++def compute_lru_resident_addrs_simt(
++        miss_count, miss_tokens, miss_slots, block_table, gvas_buffer, addr_buffer,
++        size_buffer, num_tokens_buffer, block_size, token_size_bytes_k, token_size_bytes_v,
++        gvas_k_base, gvas_v_base, addr_k_base, addr_v_base, resident_capacity, num_reqs,
++        topk, max_num_blocks, deviceId):
++    return _compute_lru_resident_addrs_with_impl(
++        compute_lru_resident_addrs_simt_impl, miss_count, miss_tokens, miss_slots, block_table,
++        gvas_buffer, addr_buffer, size_buffer, num_tokens_buffer, block_size, token_size_bytes_k,
++        token_size_bytes_v, gvas_k_base, gvas_v_base, addr_k_base, addr_v_base,
++        resident_capacity, num_reqs, topk, max_num_blocks, deviceId)
++
++
++def compute_lru_resident_addrs_simt_strict(
++        miss_count, miss_tokens, miss_slots, block_table, gvas_buffer, addr_buffer,
++        size_buffer, num_tokens_buffer, block_size, token_size_bytes_k, token_size_bytes_v,
++        gvas_k_base, gvas_v_base, addr_k_base, addr_v_base, resident_capacity, num_reqs,
++        topk, max_num_blocks, deviceId):
++    return _compute_lru_resident_addrs_with_impl(
++        compute_lru_resident_addrs_simt_strict_impl, miss_count, miss_tokens, miss_slots,
++        block_table, gvas_buffer, addr_buffer, size_buffer, num_tokens_buffer, block_size,
++        token_size_bytes_k, token_size_bytes_v, gvas_k_base, gvas_v_base, addr_k_base,
++        addr_v_base, resident_capacity, num_reqs, topk, max_num_blocks, deviceId)
+--- a/src/smem/python/memfabric_hybrid/memfabric_hybrid/__init__.py
++++ b/src/smem/python/memfabric_hybrid/memfabric_hybrid/__init__.py
+@@ -52,12 +52,25 @@
+     get_and_clear_last_err_msg
+ )
+ from _pymf_acc_offload import offload
+-from mf_acc_offload import (empty, sparse_copy, lru_resident_compact, compute_lru_resident_addrs)
++from mf_acc_offload import (
++    empty,
++    sparse_copy,
++    lru_resident_compact,
++    lru_resident_compact_simt,
++    lru_resident_compact_simt_strict,
++    compute_lru_resident_addrs,
++    compute_lru_resident_addrs_simt,
++    compute_lru_resident_addrs_simt_strict,
++)
+ 
+ offload.empty = empty
+ offload.sparse_copy = sparse_copy
+ offload.lru_resident_compact = lru_resident_compact
++offload.lru_resident_compact_simt = lru_resident_compact_simt
++offload.lru_resident_compact_simt_strict = lru_resident_compact_simt_strict
+ offload.compute_lru_resident_addrs = compute_lru_resident_addrs
++offload.compute_lru_resident_addrs_simt = compute_lru_resident_addrs_simt
++offload.compute_lru_resident_addrs_simt_strict = compute_lru_resident_addrs_simt_strict
+ 
+ 
+ __all__ = [
