@@ -1,3 +1,204 @@
+这份排查抓住了“自定义 Sparse KV 链在 PIECEWISE 图外逐层执行”这个核心问题，但有两处结论说得过满。我的判断是：
+
+| 结论 | 评价 |
+|---|---|
+| vLLM 图配置已经开启 | 基本正确 |
+| 整个运行全程没有 replay | 有较强迹象，但要满足日志完整等前提 |
+| profiler 采集会强制该 iteration eager | **不正确，混淆了两种 profile** |
+| Sparse KV manager/pybind 链位于 PIECEWISE 图外 | 基本正确 |
+| 它把整个模型主体都踢出了图 | **证据不足，也不符合 PIECEWISE 的设计** |
+| `[1,2]` 可能没有命中实际 batch | 很值得优先排查 |
+
+### 1. 图开关正确，不代表每次请求都会走图
+
+当前配置允许使用 PIECEWISE，但每次实际执行时还会调用 dispatcher。dispatcher 可以根据 token 数、batch descriptor 等条件返回 `CUDAGraphMode.NONE`：
+
+[model_runner_v1.py:3050](</home/welt/workspace/ana_simt_multibatch/vllm-ascend-fit_a5_sparse_kv_load_runtime/vllm_ascend/worker/model_runner_v1.py:3050>)
+
+```python
+if force_eager:
+    return CUDAGraphMode.NONE
+
+return self.cudagraph_dispatcher.dispatch(...)
+```
+
+因此：
+
+```text
+配置 cudagraph_mode=PIECEWISE
+             ≠
+每个运行批次实际 runtime_mode=PIECEWISE
+```
+
+`VLLM_USE_BREAKABLE_CUDAGRAPH=False` 确实只关闭 DeepSeek V4 的 breakable graph，不会关闭普通 PIECEWISE：
+
+[platform.py:57](</home/welt/workspace/ana_simt_multibatch/vllm-ascend-fit_a5_sparse_kv_load_runtime/vllm_ascend/platform.py:57>)
+
+这部分小模型判断正确。
+
+### 2. “Replaying aclgraph 0次”是强证据，但有前提
+
+当前 vllm-ascend 的逻辑是：
+
+- runtime mode 不匹配时直接 eager 执行；
+-第一次遇到 batch descriptor 时 capture；
+-再次遇到同一个 descriptor 时打印 `Replaying aclgraph` 并 replay。
+
+对应代码在：
+
+[acl_graph.py:133](</home/welt/workspace/ana_simt_multibatch/vllm-ascend-fit_a5_sparse_kv_load_runtime/vllm_ascend/compilation/acl_graph.py:133>)  
+[acl_graph.py:252](</home/welt/workspace/ana_simt_multibatch/vllm-ascend-fit_a5_sparse_kv_load_runtime/vllm_ascend/compilation/acl_graph.py:252>)
+
+所以，如果满足以下条件：
+
+- 日志来自正确的 D worker 进程；
+- INFO 日志没有被过滤；
+- 服务完整运行了多次相同 batch；
+- 服务器安装的源码与检查的版本一致；
+
+那么 `Replaying aclgraph` 为0次，确实强烈说明没有 replay。
+
+但报告又说 run13/run14 没有完成一次稳定、重复的真实推理。如果每个 batch descriptor 只走了第一次 capture，或者请求在第二次命中之前失败，那么0次 replay 也可能是正常结果。因此现在还不能写成“全程确定 eager”。
+
+另外，`trace_view.json` 中搜索不到字符串 `graph` 的证明力较弱。Profiler 里的 graph launch 不一定包含直观的 `graph` 名称。
+
+### 3. “性能采集 iteration 被强制 eager”这一条是错误的
+
+报告引用的代码确实存在：
+
+[model_runner_v1.py:3568](</home/welt/workspace/ana_simt_multibatch/vllm-ascend-fit_a5_sparse_kv_load_runtime/vllm_ascend/worker/model_runner_v1.py:3568>)
+
+```python
+force_eager=is_profile or ...
+```
+
+但它位于 `_dummy_run()` 中。这里的 `is_profile` 指的是启动阶段为了估算显存、初始化模型所做的 `profile_run`，不是后来对真实请求启动 torch_npu/MindSpore profiler。
+
+实际的性能采集只是启动 profiler，然后正常调用 `execute_model`：
+
+[worker.py:682](</home/welt/workspace/ana_simt_multibatch/vllm-ascend-fit_a5_sparse_kv_load_runtime/vllm_ascend/worker/worker.py:682>)  
+[worker.py:1018](</home/welt/workspace/ana_simt_multibatch/vllm-ascend-fit_a5_sparse_kv_load_runtime/vllm_ascend/worker/worker.py:1018>)
+
+这里没有把运行模式改成 eager。
+
+所以应当删除这条结论：
+
+> “想抓到入图 profile 与当前 vllm-ascend 实现冲突。”
+
+正常情况下，性能 profiler 可以采到 graph replay；它可能影响时序，但不会因为这段 `is_profile` 代码自动关闭图。
+
+### 4. Sparse KV 链位于 PIECEWISE 图外，这部分判断基本正确
+
+PIECEWISE 会把 `vllm::dsa_forward` 作为 splitting op：
+
+[platform.py:561](</home/welt/workspace/ana_simt_multibatch/vllm-ascend-fit_a5_sparse_kv_load_runtime/vllm_ascend/platform.py:561>)
+
+SFA offload manager 位于 Attention 调用内部，因此下面这些工作很可能每层都在图外执行：
+
+```text
+Python整理TopK
+→ manager校验
+→ staging copy
+→ pybind
+→ RunOpApiV2
+→ Plan
+→ Transfer
+→ SFA
+```
+
+这可以解释为什么，即使周围的矩阵计算已经 replay，Sparse KV 这一段仍存在逐层 Host 下发。
+
+但是，PIECEWISE 的目的就是：
+
+```text
+图内子图 → Attention图外段 → 图内子图 → Attention图外段
+```
+
+源码甚至明确说明 PIECEWISE 大约每层捕获一个子图：
+
+[acl_graph.py:167](</home/welt/workspace/ana_simt_multibatch/vllm-ascend-fit_a5_sparse_kv_load_runtime/vllm_ascend/compilation/acl_graph.py:167>)
+
+因此，自定义 Sparse KV 链在图外，**不会自动导致所有图内子图都无法建立**。报告中“把模型主体踢出了图”的说法没有足够证据。
+
+### 5. 0.08ms kernel、2.6ms间隔，不能直接全部算成 Host 空隙
+
+两次 SFA 之间还可能包含：
+
+- 当前层剩余计算；
+- 下一层 Lightning Indexer；
+- 其他 stream 上的算子；
+- stream 同步和依赖等待；
+- Sparse KV 的 staging 操作；
+- Host 下发时间。
+
+所以：
+
+```text
+2.6ms 间隔 - 0.08ms SFA
+```
+
+不能直接等于2.52ms Host 开销。
+
+只有同时看到以下证据，才能定性为 Host 下发空隙：
+
+1. 这段时间所有 NPU stream 基本都没有有效任务；
+2. CPU 线程正在执行 manager、pybind 或 `RunOpApiV2`；
+3. CPU 调用结束后紧接着出现对应的 NPU Enqueue；
+4. 没有等待通信、event 或其他 stream 依赖。
+
+同样，单独看到 `Enqueue/Dequeue` 成对出现也不够。图回放后，Profiler 仍可能展开内部设备任务。应当检查 CPU 侧是否有同数量的 `acc_offload_sparse_kv_load_runtime`/`RunOpApiV2` 调用与之对应。
+
+### 6. `[1,2]` 是现在最值得检查的因素
+
+运行时 dispatcher 使用的是实际或 padding 后的 `num_tokens`，不一定等于请求数量。
+
+例如：
+
+- 普通 decode：2个请求可能是2个 token；
+- speculative/MTP：1个请求可能包含多个 decode token；
+- 并发请求超过2时，`num_tokens` 也可能超过2。
+
+如果 capture sizes 只有 `[1,2]`，而实际稳态 decode 的 `num_tokens > 2`，dispatcher 很可能直接返回 `NONE`。这可以解释为什么配置显示 PIECEWISE，实际却从不 replay。
+
+### 建议的最小验证
+
+建议把下面设置临时加入下一次诊断运行，并确保在启动 vLLM 进程前生效：
+
+```bash
+export VLLM_LOGGING_LEVEL=DEBUG
+```
+
+对于 PIECEWISE，只有第一个 partition 默认打印 capture 日志，这是有意减少日志量；官方 vLLM 0.25.1 的 wrapper 也采用相同的按 batch descriptor capture/replay机制。[vLLM 0.25.1源码](https://raw.githubusercontent.com/vllm-project/vllm/v0.25.1/vllm/compilation/cuda_graph.py)
+
+同时开启 `cudagraph_metrics`。它会记录：
+
+- unpadded tokens；
+- padded tokens；
+- runtime mode；
+- 每种模式出现次数。
+
+这些正是官方指标提供的内容。[vLLM observability说明](https://docs.vllm.ai/en/stable/api/vllm/config/observability/)
+
+然后先不要开启性能 profiler，发一个持续生成足够多 token 的单请求，观察：
+
+1. 是否出现 `Capturing a aclgraph`；
+2. 后续是否出现 `Replaying aclgraph`；
+3. metrics 中 runtime mode 是 `PIECEWISE` 还是 `NONE`；
+4. 实际 padded/unpadded token 是否超过 `[1,2]`。
+
+判断关系如下：
+
+| 结果 | 含义 |
+|---|---|
+| 一直 `NONE` | dispatcher/桶没有命中 |
+| 有 capture，无 replay | descriptor一直变化、运行次数不足或缓存被清理 |
+| 有 PIECEWISE replay，但 Sparse KV 仍逐层下发 | 周围子图已入图，Attention/Sparse KV 仍在图外 |
+| 没有 capture 日志且 metrics 为 PIECEWISE | 再检查日志进程、debug设置和 wrapper 是否实际使用 |
+
+我目前更倾向于：**PIECEWISE 周围子图可能因 `[1,2]` 没命中而没有 replay；Sparse KV manager 链本身则确定仍在 Attention 图外逐层执行。** 这两个问题可以同时存在，但不能把后者直接当成前者的唯一原因。
+
+
+=======
 # tmp
 在。我的评估是：这份结论总体正确，当前确实应该暂停 PD E2E，先解决 D 侧 Host DRAM pool 初始化。但“根因已经完全确定为新代码跳过 Export/Import”这句话需要修正。
 
