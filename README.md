@@ -1,3 +1,120 @@
+我对照了 CANN 官方文档和 GitCode 上当前的 `88408f64` 分支。结论分两种“入图”来看：
+
+| “入图”的含义 | 当前实现 |
+|---|---|
+| 你链接里的 **GE/Ascend IR 算子入图** | **不支持** |
+| vLLM 使用的 **ACLGraph/NPUGraph 捕获回放** | **kernel 具备捕获条件，但端到端尚未验证；PIECEWISE 下大概率仍在图外，FULL_DECODE_ONLY 下有机会捕获** |
+
+### 1. 当前实现不是官方文档里的 GE 算子
+
+你给的[算子入图开发文档](https://www.hiascend.com/document/detail/zh/CANNCommunityEdition/latest/programug/Ascendcopdevg/docs/zh/guide/programming_guide/advanced_programming/operator_graph_development/overview.md)描述的是 GE 图开发。它要求提供：
+
+- 算子原型 `OpDef/OP_ADD`
+- Host Tiling
+- Shape 推导
+- DataType 推导
+- Kernel 实现
+- 算子包和 GE 入图适配代码
+
+当前 Sparse KV 实现只有：
+
+```text
+Python
+  → pybind
+  → RunOpApiV2
+  → Plan kernel
+  → Transfer kernel
+```
+
+两个 kernel 由 `bisheng -x asc` 编译成静态库：[sparse_kv_runtime.cmake](/home/welt/workspace/ana_simt_multibatch/official_mf/memfabric_hybrid-gitcode-release-1.2/src/acc_offload/csrc/operators/sparse_kv_runtime.cmake:4)
+
+然后使用 `<<<...stream>>>` 直接发射：
+
+- [Plan launch](/home/welt/workspace/ana_simt_multibatch/official_mf/memfabric_hybrid-gitcode-release-1.2/src/acc_offload/csrc/operators/acc_offload_sparse_kv_plan_runtime.cpp:546)
+- [Transfer launch](/home/welt/workspace/ana_simt_multibatch/official_mf/memfabric_hybrid-gitcode-release-1.2/src/acc_offload/csrc/operators/acc_offload_sparse_kv_transfer_runtime.cpp:258)
+
+仓库里没有找到 `OpDef`、`OP_ADD`、`InferShape`、`InferDataType` 或 Host Tiling 注册。因此 GE 不认识这是一个计算图节点，也不能对它做 GE 层面的融合、内存规划或图优化。
+
+### 2. 但它有机会被 ACLGraph 捕获
+
+ACLGraph 的要求宽松很多。CANN 会记录指定 stream 上提交的任务，后续通过 replay 一次性执行，从而减少 Host 下发开销。[CANN Capture API](https://www.hiascend.com/document/detail/zh/CANNCommunityEdition/900/API/runtimeapi/aclcppdevg_03_1782.html)
+
+官方 TorchAir 文档明确说明，ACLGraph 的 `reduce-overhead` 模式：
+
+> 不需要算子注册到 Ascend IR 计算图。
+
+[官方 reduce-overhead 文档](https://www.hiascend.com/document/detail/zh/Pytorch/710/modthirdparty/torchairuseguide/torchair_00038.html)
+
+当前代码具备几个有利条件：
+
+- 获取当前 NPU stream：[acc_offload_operators_launch.cpp](/home/welt/workspace/ana_simt_multibatch/official_mf/memfabric_hybrid-gitcode-release-1.2/src/acc_offload/csrc/launch/acc_offload_operators_launch.cpp:75)
+- Plan 和 Transfer 提交到同一个 stream。
+- 两个 launch 都是异步的，没有读取 `miss_count` 回 Host，也没有 stream synchronize。
+- 参数在回调中按值保存，避免捕获延迟执行时引用失效。
+- 输入和 LRU 状态使用预分配的固定地址。
+- 两个 kernel 合并在一次 `RunOpApiV2` 回调里：[acc_offload_operators_launch.cpp](/home/welt/workspace/ana_simt_multibatch/official_mf/memfabric_hybrid-gitcode-release-1.2/src/acc_offload/csrc/launch/acc_offload_operators_launch.cpp:77)
+
+`RunOpApiV2` 本身会把回调放进 TorchNPU TaskQueue；官方扩展示例也推荐 `stream(false) + RunOpApiV2` 维持异步下发。[TorchNPU 实现](https://gitee.com/ascend/pytorch/blob/master/torch_npu/csrc/framework/OpCommand.cpp)、[官方扩展示例](https://gitcode.com/Ascend/op-plugin/blob/master/examples/cpp_extension/README.md)
+
+因此，从 kernel launch 这一层看，**Plan 和 Transfer 没有明显的 ACLGraph 硬性障碍**。
+
+### 3. 是否真正进入 vLLM 的图，取决于图模式
+
+你们当前 vLLM‑Ascend 在 PIECEWISE 模式下，把下面两个算子设置为切图点：
+
+```python
+"vllm::mla_forward",
+"vllm::dsa_forward",
+```
+
+见 [platform.py](/home/welt/workspace/ana_simt_multibatch/vllm-ascend-fit_a5_sparse_kv_load_runtime/vllm_ascend/platform.py:571)。
+
+Sparse KV 调用发生在 `mla_forward` 内。因此：
+
+```text
+PIECEWISE：
+图内片段 → mla_forward 图外执行 → 图内片段
+                    ↓
+              Plan + Transfer
+```
+
+这种情况下，即便 Plan/Transfer 自身可以被 ACLGraph 捕获，它们也没有处于当前 piece 的捕获范围内，仍会每层经过 Python、pybind 和 `RunOpApiV2` 下发。
+
+进入 FULL/FULL_DECODE_ONLY 分支时，代码会清空 `splitting_ops`：[platform.py](/home/welt/workspace/ana_simt_multibatch/vllm-ascend-fit_a5_sparse_kv_load_runtime/vllm_ascend/platform.py:581)。这样整个 decode forward 有机会一起被 `torch.npu.NPUGraph` 捕获，Plan 和 Transfer 才可能随图 replay。
+
+所以：
+
+- 实际日志显示 `PIECEWISE`：当前 Sparse KV 链基本仍在图外。
+- 实际日志显示 `FULL_DECODE_ONLY`，且 decode 桶命中：理论上可以捕获。
+- 日志出现 `Replaying aclgraph`，只能证明某张图在 replay，不能单独证明 Plan/Transfer 已经在图内。
+
+### 4. 当前代码还有两个实际缺口
+
+第一，GitCode 分支自己的文档已经写明，尚未在 NPU 上验证完整 graph capture/replay：[sparse_kv_runtime.md](/home/welt/workspace/ana_simt_multibatch/official_mf/memfabric_hybrid-gitcode-release-1.2/docs/sparse_kv_runtime.md:172)。所以目前只能评价为“结构上可捕获”，不能评价为“已经支持并验证”。
+
+第二，当前 vLLM manager 仍调用完整检查接口：
+
+```python
+offload.sparse_kv_load_runtime(...)
+```
+
+见 [sparse_kv_offload_manager.py](/home/welt/workspace/ana_simt_multibatch/vllm-ascend-fit_a5_sparse_kv_load_runtime/vllm_ascend/distributed/kv_transfer/sparse_kv_offload/sparse_kv_offload_manager.py:1462)。
+
+它没有使用 MemFabric 新增的：
+
+```python
+prepare_sparse_kv_load_runtime(...)
+prepared.run()
+```
+
+因此只要 attention 仍在图外，每层 Python 校验、地址提取和 pybind 调用仍会发生，新写的低 Host 开销接口尚未真正接到模型热路径。
+
+此外，这两个本地版本目前还有接口版本漂移：vLLM 在调用中额外传入了 `num_physical_blocks`，[manager 第1483行](/home/welt/workspace/ana_simt_multibatch/vllm-ascend-fit_a5_sparse_kv_load_runtime/vllm_ascend/distributed/kv_transfer/sparse_kv_offload/sparse_kv_offload_manager.py:1483)，而 GitCode 分支当前 Python API 没有这个参数：[mf_sparse_kv_runtime.py](/home/welt/workspace/ana_simt_multibatch/official_mf/memfabric_hybrid-gitcode-release-1.2/src/smem/python/memfabric_hybrid/memfabric_hybrid/mf_sparse_kv_runtime.py:110)。如果服务器正好组合使用这两个版本，会先发生参数数量不匹配，根本到不了 kernel 捕获阶段。
+
+最合适的路线是：先统一这处 API，随后做一个独立的 `torch.npu.NPUGraph` 测试，把 `prepared.run()` 放进 capture，连续 replay 并与 eager 结果比较。该测试通过后，再验证 `FULL_DECODE_ONLY` 下 Plan/Transfer 是否随整图回放。现阶段没有必要先把它完全重写成 GE 算子。
+
+====================
+==================
 这份排查抓住了“自定义 Sparse KV 链在 PIECEWISE 图外逐层执行”这个核心问题，但有两处结论说得过满。我的判断是：
 
 | 结论 | 评价 |
