@@ -1,3 +1,157 @@
+是的。这次修改解决了两类问题：把新的 NPU 版 Plan/Transfer 接入官方 1.2，以及缩短每层重复执行时的 Host 调用链。
+
+官方 1.2 原本只有类似下面的能力：
+
+```text
+CPU 计算 LRU 和搬运方案
+        ↓
+生成 src/dst/len 搬运描述
+        ↓
+调用 sparse_copy
+        ↓
+NPU 按描述搬运 KV
+```
+
+官方 1.2 的 `sparse_copy` 包装本身很薄，但它要求 CPU 先准备完整的搬运清单。也就是说，LRU 查询、命中判断、槽位分配等工作主要在 CPU 基线里完成。
+
+旧 SIMT 版本把这部分工作移到了 NPU：
+
+```text
+TopK 等输入
+    ↓
+Plan kernel：查缓存、更新 LRU、分配槽位
+    ↓
+Transfer kernel：搬运缺失的 KV
+```
+
+这个方向是对的，也是新 kernel 执行时间比较短的主要原因。不过，旧 SIMT 的调用方式还存在 Host 热路径开销。
+
+每层调用大致需要：
+
+```text
+Python 检查十多个张量
+→ 读取 shape/dtype/device/contiguous
+→ 根据 shape 计算参数
+→ 查询 workspace 大小
+→ 提取十多个 data_ptr
+→ 把二十多个参数传给 pybind
+→ C++ 再检查和组织参数
+→ 提交 Plan + Transfer
+```
+
+这些工作单次未必很慢，但 decode 的每一步、每一层都执行一次，就会积累起来。NPU kernel 优化得越快，Host 准备和提交所占的比例反而越明显。
+
+我没有直接认定 profile 里的所有 Free 都来自 Python，因为设备也可能在等待其他 stream 或数据依赖。我的处理原则是：先删掉代码中可以确定为重复的 Host 工作，同时保持执行顺序和异步语义不变。
+
+具体做了这些修改。
+
+第一，把两个优化版 kernel 接入官方 1.2。
+
+新的 Plan 使用哈希查找、并行扫描和 UB 临时空间完成命中查询、miss 压缩、槽位分配和 LRU 更新，避免一些重复遍历。新的 Transfer 会把所有 miss 更均匀地分配给不同核，并使用双缓冲分块搬运。
+
+对应代码是：
+
+- [Plan kernel](/home/welt/workspace/ana_simt_multibatch/official_mf/memfabric_hybrid-gitcode-release-1.2/src/acc_offload/csrc/operators/acc_offload_sparse_kv_plan_runtime.cpp)
+- [Transfer kernel](/home/welt/workspace/ana_simt_multibatch/official_mf/memfabric_hybrid-gitcode-release-1.2/src/acc_offload/csrc/operators/acc_offload_sparse_kv_transfer_runtime.cpp)
+
+Plan 和 Transfer 仍然是两个设备 kernel，因为 Transfer 必须使用 Plan 产生的结果。但在 Host 看来，它们由同一个框架回调连续提交到当前 NPU stream：
+
+```text
+一次 Python/pybind 调用
+        ↓
+一次 RunOpApiV2
+        ↓
+Plan kernel
+        ↓
+Transfer kernel
+```
+
+旧 SIMT 版本其实已经是这样，因此性能提升并不是从“两次 Python 调用变成一次”。主要收益来自新 kernel 和后面的 prepared 接口。
+
+第二，把“首次检查”和“每层运行”拆开。
+
+我增加了两种调用方式：
+
+```python
+# 普通接口：每次调用都检查
+sparse_kv_load_runtime(...)
+
+# 快速接口：初始化时检查一次
+prepared = prepare_sparse_kv_load_runtime(...)
+
+# 热路径中反复调用
+prepared.run()
+```
+
+`prepare` 阶段完成：
+
+- 检查张量类型、shape、device 和连续性；
+- 提取所有张量地址；
+- 确认 workspace；
+- 整理 Plan/Transfer 的参数；
+- 保存张量引用，避免底层内存提前释放。
+
+此后张量里的内容可以改变，例如新的 TopK、请求 ID 和 LRU 状态，但张量的存储地址和形状保持不变。这样每层调用 `run()` 时就不需要重新读取十多个张量的元数据，也不需要重新提取地址和编组大量参数。
+
+主要代码在：
+
+- [Python prepared API](/home/welt/workspace/ana_simt_multibatch/official_mf/memfabric_hybrid-gitcode-release-1.2/src/smem/python/memfabric_hybrid/memfabric_hybrid/mf_sparse_kv_runtime.py)
+- [pybind 封装](/home/welt/workspace/ana_simt_multibatch/official_mf/memfabric_hybrid-gitcode-release-1.2/src/acc_offload/csrc/python_wrapper/pymf_sparse_kv_runtime.cpp)
+- [Host 实现](/home/welt/workspace/ana_simt_multibatch/official_mf/memfabric_hybrid-gitcode-release-1.2/src/acc_offload/csrc/acc_offload_sparse_kv_runtime.cpp)
+- [公开接口](/home/welt/workspace/ana_simt_multibatch/official_mf/memfabric_hybrid-gitcode-release-1.2/src/acc_offload/include/host/acc_offload_sparse_kv_runtime.h)
+
+预期的热路径因此从：
+
+```text
+Python 全量检查
+→ workspace 查询
+→ 提取全部地址
+→ 参数编组
+→ pybind
+→ Plan
+→ Transfer
+```
+
+缩短成：
+
+```text
+prepared.run()
+→ 检查句柄是否有效
+→ 获取当前 stream
+→ Plan
+→ Transfer
+```
+
+第三，复用了官方 1.2 的内存管理方式。
+
+不能简单把普通 CPU 指针交给 NPU kernel。我增加了 Host 地址范围检查以及设备可访问地址转换，并记录内存池初始化代次。如果内存池被重新初始化，旧的 prepared 对象会拒绝运行，防止它继续使用已经失效的地址。
+
+这部分主要保证正确性，但它也是“只绑定一次地址”的基础。
+
+第四，隔离了 A5 kernel 的构建。
+
+新的 Plan 使用混合 SIMD/SIMT 编译入口，因此通过 `bisheng -x asc` 单独生成静态库，再链接到官方扩展中：
+
+- [构建配置](/home/welt/workspace/ana_simt_multibatch/official_mf/memfabric_hybrid-gitcode-release-1.2/src/acc_offload/csrc/operators/sparse_kv_runtime.cmake)
+
+这主要解决兼容性，不会天然让运行变快，也不会改变 Plan/Transfer 的执行逻辑。
+
+需要特别说明：prepared 接口已经在 MemFabric 库里实现，但当前看到的 vLLM manager 仍然调用普通的、每次检查的接口：
+
+- [当前 manager 调用位置](/home/welt/workspace/ana_simt_multibatch/vllm-ascend-fit_a5_sparse_kv_load_runtime/vllm_ascend/distributed/kv_transfer/sparse_kv_offload/sparse_kv_offload_manager.py:1462)
+
+因此目前可以分成两部分看：
+
+- 新 Plan/Transfer kernel 的设备端优化已经接入；
+- prepared 带来的 Host 优化只有在 manager 创建并复用 prepared 对象后才会真正生效。
+
+另外，上游的 `index_select`、`copy_`、TopK 整理等操作仍然存在；每层重新执行 Plan、ACLGraph 能否捕获，以及 `skip_topk` 的跨层复用也没有被这次修改解决。
+
+所以这次工作的准确结论是：**库层已经提供更快的 NPU kernel 和低开销 Host 接口，但要获得完整的端到端收益，还需要把 vLLM manager 改为复用 prepared 对象，然后在 A5 上重新抓 profile，分别确认 Host gap、Plan/Transfer 时间和总体 attention 段时间。**
+
+
+=================
+==================
 我对照了 CANN 官方文档和 GitCode 上当前的 `88408f64` 分支。结论分两种“入图”来看：
 
 | “入图”的含义 | 当前实现 |
