@@ -1,3 +1,161 @@
+端侧 AI 的**观测数据很有价值**，但它被旧日志里的“TP-shared”误导了。最终方向接近，准确根因应该改写为：
+
+> 旧补丁把实际 KV 池改成了“每个 TP rank 一套本地 mapped-host 池”，但 PD 拉取仍然沿用“所有 TP rank 共同填充一套共享池”的分片方式。于是每个本地池只收到一部分 Main KV；Attention 选到其他 rank 负责的 token 时，就会从未填充的位置加载数据。
+
+这比“TP 共享偶尔失败”更准确。
+
+旧补丁实际上同时存在两套互相矛盾的语义。
+
+原代码仍然初始化：
+
+```python
+config.alloc_size = 384GB if tp_rank == 0 else 0
+config.scene = offload.Scene.SHARED
+```
+
+所以日志仍然打印：
+
+```text
+78 TP-shared main layers
+```
+
+但补丁随后绕开了这个 MemFabric 共享池，改用：
+
+```python
+aclrtMallocHost
+aclrtHostRegisterV2
+aclrtHostGetDevicePointer
+```
+
+而且明确改成：
+
+```python
+if tp_rank == 0 or _WZJ_KV_OFFLOAD_MAPPED_HOST:
+    # 每个 rank 都分配自己的 CPU KV
+```
+
+补丁还做了这些配套修改：
+
+- 每个 TP rank 都有 `k_caches_cpu/v_caches_cpu`；
+- mapped-host 模式不再广播 rank0地址；
+- 每个 rank 使用自己的 `gvas_k_bases/gvas_v_bases`；
+- 每个 rank 都写回自己新产生的 Decode KV；
+- 非 rank0 的 `_cpu_cache_pair()` 也返回本地池。
+
+这些改动可以在你原来的 [补丁文件](/home/welt/.codex/attachments/8c5e559a-02d5-41f1-8071-33f7605a041b/pasted-text.txt:1014) 中看到。
+
+所以真实结构已经变成：
+
+```text
+TP rank 0 → 本地 Host Pool 0
+TP rank 1 → 本地 Host Pool 1
+TP rank 2 → 本地 Host Pool 2
+TP rank 3 → 本地 Host Pool 3
+```
+
+“只有 rank0 分配384GB”的配置描述的是原来的 MemFabric SHARED 池，**不能说明 patched CPU KV 只有 rank0分配**。旧补丁实际让四个 rank 都另外分配了 mapped-host KV。
+
+真正没有同步修改的是 D 侧拉取逻辑。它仍然执行：
+
+```python
+owned_start, owned_end = _tp_block_range(
+    len(d_main_ids),
+    self.tp_rank,
+    state.tp_size,
+)
+```
+
+见旧版 [read_thread.py](/home/welt/workspace/kvoffload/cpu_baseline/vllm_ascend_0723/vllm-ascend/vllm_ascend/distributed/kv_transfer/sfa_pd_cpu_offload/read_thread.py:466)。
+
+这段代码原本适用于共享池：
+
+```text
+rank0 拉 block 0～24 ┐
+rank1 拉 block 25～49│
+rank2 拉 block 50～74├──共同填入同一套共享池
+rank3 拉 block 75～99┘
+```
+
+可补丁把池改成本地独立池后，行为变成了：
+
+```text
+Pool 0：只有 block 0～24
+Pool 1：只有 block 25～49
+Pool 2：只有 block 50～74
+Pool 3：只有 block 75～99
+```
+
+每个 NPU 的 Lightning Indexer/TopK 都可能选择任意历史 token。例如 rank1选到 block 10 时，它会从自己的 Pool 1读取，但 Pool 1的 block 10从未拉取，里面可能是 NaN、旧值或未初始化数据。
+
+随后发生：
+
+```text
+错误 Host KV
+→ sparse_copy 搬入 topk_buffer
+→ Sparse Flash Attention 产生 NaN
+→ 下一层 Query 也变成 NaN
+→ 后续层全部雪崩
+→ 输出连续 !!!
+```
+
+这也解释了为什么 TP=1 的5层版本不暴露问题：
+
+```text
+TP=1
+→ 不存在分片
+→ 唯一 rank 拉取全部 Main KV
+→ 本地池完整
+```
+
+而 TP=4 会暴露：
+
+```text
+TP=4
+→ 每个 rank 只拉约1/4
+→ 但每个 rank 拥有独立池
+→ 每个池都不完整
+```
+
+“某些层 finished read 4次，某些层1次”也不一定随机。`finished read` 只有当前 rank 获得非空传输描述符时才打印：
+
+- 请求只有1个 Main block 时，`_tp_block_range()` 只会分给一个 rank，所以通常只打印1次；
+- block 数量足够多时，四个 rank 都有分片，可能打印4次；
+- 含 Indexer 的层每个 rank 还有本地 Indexer 目标，也更容易打印4次。
+
+所以不能用 `78 + 21×4` 直接推导日志总数。日志次数受 block 数量、分片和 Indexer 是否存在共同影响。
+
+还有一个检查口径需要注意：如果“97% NaN”是扫描完整的4096容量 resident buffer 得出的，它本身不一定说明错误，因为没有被使用的槽位可以保持未初始化。真正有决定性意义的是：
+
+```text
+current_slots 指向的槽位是否为 NaN
+或者
+本轮 miss_slots 写入后对应槽位是否为 NaN
+```
+
+如果探针检查的是这些真正被 SFA 引用的槽位，那么“topk_buffer 有效输入为 NaN”就是实锤；如果扫描的是完整4096槽，则97%这个比例需要谨慎解释。
+
+端侧 AI 最后说“可能需要从 rank0广播给其他 rank”，方向上是为了让每个 rank得到完整数据，但不一定是最佳修法。旧补丁有两种理论修法：
+
+1. 恢复真正的 TP共享池，然后继续让四个 rank分片拉取；
+2. 保留每个 rank本地池，让每个 rank都拉取完整 Main KV。
+
+我们新写的 A5版本选择的是第二种：
+
+```text
+A5 rank-local Host Pool
+→ replicate_main_pool=True
+→ 跳过 _tp_block_range 分片
+→ 每个 Decode TP rank 拉取完整 Main KV
+```
+
+所以这次端侧结果反而进一步验证了我们新方案里“每个 A5 TP rank必须完整拉取 Main KV”的必要性。
+
+端侧结论可以修正成一句更准确的话：
+
+> `resident_seq_lens` 已修好；当前旧补丁把 A5 CPU KV改成了 per-rank mapped-host 池，却仍按 TP共享池方式分片拉取 Main KV，导致每个 rank的本地池不完整，TopK命中未填充 token 后将 NaN装入 resident buffer，最终造成 Attention雪崩。
+
+我没有修改任何代码。
+===
 是的。这次修改解决了两类问题：把新的 NPU 版 Plan/Transfer 接入官方 1.2，以及缩短每层重复执行时的 Host 调用链。
 
 官方 1.2 原本只有类似下面的能力：
