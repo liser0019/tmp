@@ -1,0 +1,23 @@
+diff --git a/attention/sparse_kv_plan/op_kernel/sparse_kv_plan.cpp b/attention/sparse_kv_plan/op_kernel/sparse_kv_plan.cpp
+index d7611aff0f7e79d31ee06ffca1630026d6a76075..829db91102fb28b2d32e8731a8028bb20c09d2da 100644
+--- a/attention/sparse_kv_plan/op_kernel/sparse_kv_plan.cpp
++++ b/attention/sparse_kv_plan/op_kernel/sparse_kv_plan.cpp
+@@ -1089,0 +1090,9 @@ __aicore__ inline int32_t RunNarrowPairedRequest(AscendC::TPipe &pipe, AscendC::
++__aicore__ inline void InitializeGroupStatus(__gm__ int32_t *errors, int64_t first, int64_t rows,
++                                             int32_t leaderStatus = INT32_MAX)
++{
++    errors[first] = leaderStatus;
++    for (int64_t row = first + 1; row < first + rows; ++row) {
++        errors[row] = INT32_MAX;
++    }
++}
++
+@@ -1125 +1134 @@ __aicore__ inline void RunOrderedPlan(GM_ADDR reqIds, GM_ADDR topkIndices, GM_AD
+-            errors[group * rowsPerRequest] = group == 0 ? -1 : INT32_MAX;
++            InitializeGroupStatus(errors, group * rowsPerRequest, rowsPerRequest, group == 0 ? -1 : INT32_MAX);
+@@ -1163 +1172 @@ __aicore__ inline void RunOrderedPlan(GM_ADDR reqIds, GM_ADDR topkIndices, GM_AD
+-            errors[first] = INT32_MAX;
++            InitializeGroupStatus(errors, first, rowsPerRequest);
+@@ -1195 +1204 @@ __aicore__ inline void RunOrderedPlan(GM_ADDR reqIds, GM_ADDR topkIndices, GM_AD
+-            errors[first] = INT32_MAX;
++            InitializeGroupStatus(errors, first, rowsPerRequest);
