@@ -1,0 +1,126 @@
+diff --git a/attention/sparse_kv_plan/README.md b/attention/sparse_kv_plan/README.md
+index c7539f1a461c547ede69b53e301c8ed3039b8bc3..4f22ba917e944b727663f58b8e1c040d562969c0 100644
+--- a/attention/sparse_kv_plan/README.md
++++ b/attention/sparse_kv_plan/README.md
+@@ -46 +46 @@ Ordered V1 在 TND、单 key head 配置下的 `sparse_indices` 形状为 `[Q,1,
+-| `plan_workspace` | `[Q*1024]` | 前 `Q` 项初始化为 `INT32_MAX`。任意负值表示拒绝输入，调用方应停止消费结果 |
++| `plan_workspace` | `[Q*1024]` | 前 `Q` 项首次初始化为 `INT32_MAX`。每次调用刷新请求组首行状态。前 `Q` 项中出现负值表示本轮拒绝输入，调用方应停止消费结果 |
+diff --git a/attention/sparse_kv_plan/op_host/sparse_kv_plan_tiling.cpp b/attention/sparse_kv_plan/op_host/sparse_kv_plan_tiling.cpp
+index 4679d7d86a35edf487541e9f36d7b5dbf88b7c62..b050f536c27f6c4b57fd6c4ed37b32d7bcbadb90 100644
+--- a/attention/sparse_kv_plan/op_host/sparse_kv_plan_tiling.cpp
++++ b/attention/sparse_kv_plan/op_host/sparse_kv_plan_tiling.cpp
+@@ -75,2 +75,3 @@ ge::graphStatus PlanTiling(gert::TilingContext *context)
+-    if (blockDim > tiling->maxRequests) {
+-        context->SetScheduleMode(1);
++    const bool cooperative = blockDim > tiling->maxRequests;
++    if (cooperative && context->SetScheduleMode(1) != ge::GRAPH_SUCCESS) {
++        return ge::GRAPH_FAILED;
+@@ -79 +80 @@ ge::graphStatus PlanTiling(gert::TilingContext *context)
+-    context->SetTilingKey(0);
++    context->SetTilingKey(cooperative ? 1U : 0U);
+diff --git a/attention/sparse_kv_plan/op_kernel/sparse_kv_plan.cpp b/attention/sparse_kv_plan/op_kernel/sparse_kv_plan.cpp
+index 268757bc6abb8eb88fc2022f5782384acad6538d..d7611aff0f7e79d31ee06ffca1630026d6a76075 100644
+--- a/attention/sparse_kv_plan/op_kernel/sparse_kv_plan.cpp
++++ b/attention/sparse_kv_plan/op_kernel/sparse_kv_plan.cpp
+@@ -1089,0 +1090 @@ __aicore__ inline int32_t RunNarrowPairedRequest(AscendC::TPipe &pipe, AscendC::
++template <bool cooperative>
+@@ -1123,2 +1124,2 @@ __aicore__ inline void RunOrderedPlan(GM_ADDR reqIds, GM_ADDR topkIndices, GM_AD
+-        if (blockIndex == 0) {
+-            errors[0] = -1;
++        for (int64_t group = blockIndex; group < planTiling.maxRequests; group += blockCount) {
++            errors[group * rowsPerRequest] = group == 0 ? -1 : INT32_MAX;
+@@ -1155 +1156 @@ __aicore__ inline void RunOrderedPlan(GM_ADDR reqIds, GM_ADDR topkIndices, GM_AD
+-    if (blockCount > planTiling.maxRequests) {
++    if constexpr (cooperative) {
+@@ -1160,0 +1162,3 @@ __aicore__ inline void RunOrderedPlan(GM_ADDR reqIds, GM_ADDR topkIndices, GM_AD
++        if (!upperRange) {
++            errors[first] = INT32_MAX;
++        }
+@@ -1189 +1193,7 @@ __aicore__ inline void RunOrderedPlan(GM_ADDR reqIds, GM_ADDR topkIndices, GM_AD
+-    for (int64_t first = blockIndex * rowsPerRequest; first < rows; first += blockCount * rowsPerRequest) {
++    for (int64_t first = blockIndex * rowsPerRequest; first < planTiling.maxRows; first += blockCount * rowsPerRequest) {
++        if constexpr (!cooperative) {
++            errors[first] = INT32_MAX;
++        }
++        if (first >= rows) {
++            continue;
++        }
+@@ -1263,0 +1274 @@ extern "C" __global__ __aicore__ void sparse_kv_plan(GM_ADDR reqIds, GM_ADDR top
++    KERNEL_TASK_TYPE(1, KERNEL_TYPE_MIX_AIV_1_0);
+@@ -1266,3 +1277,11 @@ extern "C" __global__ __aicore__ void sparse_kv_plan(GM_ADDR reqIds, GM_ADDR top
+-    sparse_plan::RunOrderedPlan(reqIds, topkIndices, stablePrefixLens, visibleSeqLens, tokenToReq, activeRows, lastReqIds,
+-                   slotToToken, lruSlots, currentSlots, missCount, missTokens, missSlots, compactWorkspace, rowModes,
+-                   residentRows, residentBlockTable, tiling);
++    if (TILING_KEY_IS(1)) {
++        sparse_plan::RunOrderedPlan<true>(reqIds, topkIndices, stablePrefixLens, visibleSeqLens, tokenToReq,
++                                         activeRows, lastReqIds, slotToToken, lruSlots, currentSlots, missCount,
++                                         missTokens, missSlots, compactWorkspace, rowModes, residentRows,
++                                         residentBlockTable, tiling);
++    } else {
++        sparse_plan::RunOrderedPlan<false>(reqIds, topkIndices, stablePrefixLens, visibleSeqLens, tokenToReq,
++                                          activeRows, lastReqIds, slotToToken, lruSlots, currentSlots, missCount,
++                                          missTokens, missSlots, compactWorkspace, rowModes, residentRows,
++                                          residentBlockTable, tiling);
++    }
+diff --git a/attention/sparse_kv_plan/op_kernel/sparse_kv_plan_wide_team.h b/attention/sparse_kv_plan/op_kernel/sparse_kv_plan_wide_team.h
+index 51dec98f90ec58fb933555493e50bc07a4be37fe..9a156f10ba8c5bc24a06e3ea5d444972dd374336 100644
+--- a/attention/sparse_kv_plan/op_kernel/sparse_kv_plan_wide_team.h
++++ b/attention/sparse_kv_plan/op_kernel/sparse_kv_plan_wide_team.h
+@@ -427,0 +428,32 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kPlanThreads) inline void CommitRange(__ubuf
++namespace sparse_plan::wide_pair {
++constexpr uint32_t kMaxHardwareMergeSource = 4095U;
++
++// The two intermediate lists are sorted by descending score. Scatter each
++// record at its rank in the combined list, preferring the left list on ties.
++__simt_vf__ __aicore__ LAUNCH_BOUND(kPlanThreads) inline void MergeOversizedLists(
++    __ubuf__ int32_t *output, const __ubuf__ int32_t *left, const __ubuf__ int32_t *right,
++    uint32_t leftCount, uint32_t rightCount)
++{
++    for (uint32_t i = threadIdx.x; i < leftCount + rightCount; i += kPlanThreads) {
++        const bool fromLeft = i < leftCount;
++        const uint32_t index = fromLeft ? i : i - leftCount;
++        const auto *source = fromLeft ? left : right;
++        const auto *other = fromLeft ? right : left;
++        const auto *scores = reinterpret_cast<const __ubuf__ float *>(other);
++        const float score = reinterpret_cast<const __ubuf__ float *>(source)[2U * index];
++        uint32_t lo = 0U, hi = fromLeft ? rightCount : leftCount;
++        while (lo < hi) {
++            const uint32_t mid = lo + (hi - lo) / 2U;
++            if (scores[2U * mid] > score || (!fromLeft && scores[2U * mid] == score)) {
++                lo = mid + 1U;
++            } else {
++                hi = mid;
++            }
++        }
++        const uint32_t rank = index + lo;
++        output[2U * rank] = source[2U * index];
++        output[2U * rank + 1U] = source[2U * index + 1U];
++    }
++}
++} // namespace sparse_plan::wide_pair
++
+@@ -606,2 +638,9 @@ __aicore__ inline void MergeRange(AscendC::TPipe &pipe, AscendC::LocalTensor<int
+-            finalInputs[2] = finalInputs[3] = finalInputs[0];
+-            MergeLists(pipe, data, kPacketA, finalInputs, finalLengths, finalCount);
++            if (finalLengths[0] > kMaxHardwareMergeSource || finalLengths[1] > kMaxHardwareMergeSource) {
++                asc_vf_call<MergeOversizedLists>(dim3(kPlanThreads), scan + kPacketA, scan + finalInputs[0],
++                                                scan + finalInputs[1], finalLengths[0], finalLengths[1]);
++                WaitForVector(pipe);
++                PublishScalarToVector(pipe);
++            } else {
++                finalInputs[2] = finalInputs[3] = finalInputs[0];
++                MergeLists(pipe, data, kPacketA, finalInputs, finalLengths, finalCount);
++            }
+@@ -910,2 +949,10 @@ __aicore__ inline void MergeRange(AscendC::TPipe &pipe, AscendC::LocalTensor<int
+-            finalInputs[2] = finalInputs[3] = finalInputs[0];
+-            MergeLists(pipe, data, kPacketA, finalInputs, finalLengths, finalCount);
++            if (finalLengths[0] > kMaxHardwareMergeSource || finalLengths[1] > kMaxHardwareMergeSource) {
++                // Complete the vector writes to bank B before the SIMT merge reads it.
++                WaitForVector(pipe);
++                PublishScalarToVector(pipe);
++                asc_vf_call<MergeOversizedLists>(dim3(kPlanThreads), scan + kPacketA, scan + finalInputs[0],
++                                                scan + finalInputs[1], finalLengths[0], finalLengths[1]);
++            } else {
++                finalInputs[2] = finalInputs[3] = finalInputs[0];
++                MergeLists(pipe, data, kPacketA, finalInputs, finalLengths, finalCount);
++            }

@@ -1,12 +1,19 @@
 # SparseKvPlan ABC 修复前后对照
 
-本目录含自包含的合成输入、CPU 参考、ACLNN 启动器和性能报告脚本。使用两个独立 vendor，在各自的 Python 进程里加载。算子源码及补丁通过原工程或内部传输准备。
+本目录比较原 ABC 联合 Plan 和应用三项修复后的 ABC 联合 Plan。两版使用相同的有序 TopK、缓存初态和 ACLNN 接口。
 
-## 环境
+## 从 GitHub 测试分支一键构建并测试
 
-- Ascend950，CANN 9.2.1，能运行 PyTorch 和 `torch_npu` profiler 的 Python，安装 NumPy。
-- 默认测试逻辑设备 0。保持测试期间设备空闲。
-- 默认 Batch14。边界工况要求四 AIV／请求。报告会核对为 `4 × Batch` 个 block。若设备可用 AIV 不足，适当降低 `BATCH`。双流测试需要 Batch 对应的两个四核 launch 能接近或超过设备总核数时才覆盖抢核压力。
+```bash
+DEVICE=0 bash sparse_kv_plan_abc_test/one-click.sh
+```
+
+脚本自动从 GitCode 拉取 `lingyuehjh/ops-transformer`，固定到 `1d8508dfb97b987a75f6091c62a8152325cc1c25`。它创建 before、after 两份源码，在 after 应用本目录的补丁，并验证其源码树与 `fccb7100` 一致。随后分别构建、安装两版 vendor，再采集正确性与性能。结果留在启动时打印的 `/workspace/tmp/abc-validation.XXXXXX`，报告路径为其下的 `run/results/report.md`。
+
+- 设备侧需要 Ascend950、已安装的 CANN 开发工具链、驱动，以及能导入 NumPy、PyTorch 和 `torch_npu` profiler 的 Python。脚本会在构建前检查这些依赖。
+- 自动查找常见的 CANN 9.2.1、9.2.0 和默认安装路径。9.2.0 的设备构建兼容性以服务器日志为准。指定环境或 Python 时，可以用 `CANN_ENV=/path/to/set_env.sh PYTHON=/path/to/python3 DEVICE=0 bash sparse_kv_plan_abc_test/one-click.sh`。
+- 默认 `BATCH=14 WARMUP=5 REPEAT=20`。边界工况要求四 AIV／请求，报告核对实际 Block Num。可设 `RUN_ROOT=/另一个目录`，或者把一个新目录作为脚本的位置参数。
+- `bash sparse_kv_plan_abc_test/one-click.sh --prepare-only` 只拉取并验证两份源码，可在无 NPU 的机器上使用。两版完整源码由脚本从 GitCode 取回，GitHub 上保留测试代码和增量修复补丁。
 
 ## 已有两个 vendor
 
@@ -21,19 +28,7 @@ DEVICE=0 BATCH=14 WARMUP=5 REPEAT=20 bash run.sh \
   /workspace/abc_validation_01
 ```
 
-## 从源码构建后测试
-
-准备两个独立的 `ops-transformer` checkout，修复前对应 `1d8508df`，修复后在其基础上应用修复补丁。若只拿到了上游 `ec1b2888`，先分别应用内部交付的 ABC 基线补丁，再仅在 after 应用三项修复的补丁。从标准构建入口编译，分别安装到本次结果目录。该步骤需要 CANN 编译工具链。
-
-```bash
-source /usr/local/Ascend/cann-9.2.1/set_env.sh
-DEVICE=0 BATCH=14 WARMUP=5 REPEAT=20 bash build-and-run.sh \
-  /workspace/ops-transformer-before \
-  /workspace/ops-transformer-after \
-  /workspace/abc_validation_02
-```
-
-可覆盖 `PYTHON`、`DEVICE`、`BATCH`、`WARMUP`、`REPEAT` 和 `CASE_TIMEOUT`。环境变量 `SOC` 影响源码构建，默认 `ascend950`。输出路径需为新目录。
+已有两份正确的源码 checkout 时，可以直接执行 `build-and-run.sh BEFORE_SOURCE AFTER_SOURCE NEW_OUTPUT_DIR`。手动入口在运行前需要加载 CANN 环境。
 
 ## 验证与报告
 
