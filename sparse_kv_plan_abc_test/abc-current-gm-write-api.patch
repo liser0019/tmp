@@ -1,0 +1,22 @@
+diff --git a/attention/sparse_kv_plan/op_kernel/sparse_kv_plan.cpp b/attention/sparse_kv_plan/op_kernel/sparse_kv_plan.cpp
+index bbe408e25f5cd9461ec04a57598e049d46f395e3..6a978905be0cecbc4514a425be6f3958101256b9 100644
+--- a/attention/sparse_kv_plan/op_kernel/sparse_kv_plan.cpp
++++ b/attention/sparse_kv_plan/op_kernel/sparse_kv_plan.cpp
+@@ -1094 +1094 @@ __aicore__ inline void InitializeGroupStatus(__gm__ int32_t *errors, int64_t fir
+-    AscendC::WriteGmByPassDCache<int32_t>(errors + first, leaderStatus);
++    AscendC::WriteGmBypassDCache<int32_t>(errors + first, leaderStatus);
+@@ -1096 +1096 @@ __aicore__ inline void InitializeGroupStatus(__gm__ int32_t *errors, int64_t fir
+-        AscendC::WriteGmByPassDCache<int32_t>(errors + row, INT32_MAX);
++        AscendC::WriteGmBypassDCache<int32_t>(errors + row, INT32_MAX);
+@@ -1197 +1197 @@ __aicore__ inline void RunOrderedPlan(GM_ADDR reqIds, GM_ADDR topkIndices, GM_AD
+-            AscendC::WriteGmByPassDCache<int32_t>(errors + first, -1);
++            AscendC::WriteGmBypassDCache<int32_t>(errors + first, -1);
+@@ -1215 +1215 @@ __aicore__ inline void RunOrderedPlan(GM_ADDR reqIds, GM_ADDR topkIndices, GM_AD
+-            AscendC::WriteGmByPassDCache<int32_t>(errors + first, -1);
++            AscendC::WriteGmBypassDCache<int32_t>(errors + first, -1);
+@@ -1235 +1235 @@ __aicore__ inline void RunOrderedPlan(GM_ADDR reqIds, GM_ADDR topkIndices, GM_AD
+-                AscendC::WriteGmByPassDCache<int32_t>(errors + first, -1);
++                AscendC::WriteGmBypassDCache<int32_t>(errors + first, -1);
+@@ -1271 +1271 @@ __aicore__ inline void RunOrderedPlan(GM_ADDR reqIds, GM_ADDR topkIndices, GM_AD
+-            AscendC::WriteGmByPassDCache<int32_t>(errors + first, -1);
++            AscendC::WriteGmBypassDCache<int32_t>(errors + first, -1);

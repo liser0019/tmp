@@ -2,6 +2,17 @@
 
 本目录比较原 ABC 联合 Plan 和应用三项修复后的 ABC 联合 Plan。两版使用相同的有序 TopK、缓存初态和 ACLNN 接口。
 
+## 验证 DCache 写入 API 改名
+
+```bash
+DEVICE=0 bash sparse_kv_plan_abc_test/run-workspace-status.sh --compare-write-api \
+  /workspace/tmp/abc-validation.YO793j/workspace-status.nojmqW
+```
+
+脚本复用上次已通过专项测试的 `install-after` 及构建缓存。新安装包按 GitCode 提交 `5e1ff528` 构建。两版都已修复跟随行状态残留，源码只差六处 GM 写入 API 名称。`before` 使用 `WriteGmByPassDCache`，`after` 使用 `WriteGmBypassDCache`。
+
+两版都应通过 batch 1／33 的 MTP0→MTP1 状态专项。默认随后采集 MTP3／7 冷热耗时，batch 14、预热 5 次、正式采样 20 次。设 `PERF=0` 可只测正确性。结果保存在新建的 `gm-write-api.XXXXXX` 目录，结束标记为 `GM_WRITE_API_COMPARISON_PASSED`。
+
 ## 验证 MTP 切换时的 workspace 状态刷新
 
 ```bash
