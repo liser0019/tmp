@@ -356,6 +356,8 @@ def main():
     parser.add_argument("--warmup", type=int, default=5)
     parser.add_argument("--repeat", type=int, default=20)
     parser.add_argument("--phase", choices=("normal", "boundary", "streams"), required=True)
+    parser.add_argument("--skip-retry", action="store_true",
+                        help="Keep the invalid-input retry gate out of a performance-only run")
     args = parser.parse_args()
     if args.batch < 1 or args.warmup < 1 or args.repeat < 1:
         parser.error("batch, warmup and repeat must be positive")
@@ -383,7 +385,7 @@ def main():
             measure(torch, torch_npu.profiler, f, args.output, args.warmup, args.repeat)
         finally:
             f.plan.close()
-    if args.phase == "normal":
+    if args.phase == "normal" and not args.skip_retry:
         for batch in (2, 17, 33):
             f = Fixture(torch, device, f"retry-b{batch}", args.opapi, batch, 4, "short", True)
             try:

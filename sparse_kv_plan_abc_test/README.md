@@ -2,6 +2,21 @@
 
 本目录比较原 ABC 联合 Plan 和应用三项修复后的 ABC 联合 Plan。两版使用相同的有序 TopK、缓存初态和 ACLNN 接口。
 
+## 复用上次构建，追加硬件归并对照
+
+如果已经编译并安装原 ABC 和 SIMT 修复版，使用同一份源码和依赖缓存，只编译硬件归并版。
+
+```bash
+DEVICE=4 bash sparse_kv_plan_abc_test/run-hardware.sh /workspace/tmp/abc-validation.YO793j
+```
+
+脚本默认从上次运行目录的 `run-no-tls` 读取两个已安装的 vendor，从 `after/third_party` 读取依赖缓存。安装目录不同可通过第二个位置参数指定，缓存不同可通过 `CANN_3RD_LIB_PATH` 指定。CANN 和 Python 优先沿用上次 `environment.log` 的配置，也可指定 `CANN_ENV` 和 `PYTHON`。源码从已有 `before` worktree 取得，无需重新克隆 GitCode。
+
+- 常规 MTP3／7 冷热由三版同场对照。MTP7 超限及 4095／4096 临界输入只比较 SIMT 和硬件两条修复路线。
+- 硬件版把过长中间队列拆成对齐的小段，交给一次二级 `MrgSort`。比较结果覆盖 Plan 的 CPU 参考校验、P50/P95、输入输出指纹和实际 Block Num。
+- 默认 `BATCH=14 WARMUP=5 REPEAT=20`。临界用例需四 AIV／请求。完整报告在脚本打印的新 `hardware-comparison.XXXXXX/results/report.md`，相邻目录保留构建日志、原始 CSV 和设备对象校验和。
+- 性能入口仅执行有效输入，原 `run.sh` 仍保留拒绝后重试和多流门禁。已知上一轮 SIMT 版的 `retry-b2` 未通过，需要独立定位。
+
 ## 从 GitHub 测试分支一键构建并测试
 
 ```bash

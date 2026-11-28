@@ -1,0 +1,247 @@
+diff --git a/attention/sparse_kv_plan/op_kernel/sparse_kv_plan_merge_sources.h b/attention/sparse_kv_plan/op_kernel/sparse_kv_plan_merge_sources.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..a45324813d6f17301cf7be798e5273a6f97956b0
+--- /dev/null
++++ b/attention/sparse_kv_plan/op_kernel/sparse_kv_plan_merge_sources.h
+@@ -0,0 +1,54 @@
++/*
++ * Copyright (c) Huawei Technologies Co., Ltd. 2026. All rights reserved.
++ * SPDX-License-Identifier: Apache-2.0
++ */
++#ifndef SPARSE_KV_PLAN_MERGE_SOURCES_H
++#define SPARSE_KV_PLAN_MERGE_SOURCES_H
++
++#include <cstdint>
++
++namespace sparse_plan::wide_pair {
++
++constexpr uint32_t kMaxHardwareMergeSource = 4095U;
++constexpr uint32_t kMergeRecordWords = 2U;
++constexpr uint32_t kAlignedMergeSegment = kMaxHardwareMergeSource & ~3U;
++constexpr uint32_t kMaxRecordsInTwoSegments = kAlignedMergeSegment + kMaxHardwareMergeSource;
++static_assert(kAlignedMergeSegment * kMergeRecordWords * sizeof(uint32_t) % 32U == 0U);
++
++__aicore__ inline uint32_t AppendMergeSegments(uint32_t offset, uint32_t length, uint32_t count,
++                                               uint32_t (&offsets)[4], uint16_t (&lengths)[4])
++{
++    while (length > kMaxHardwareMergeSource) {
++        offsets[count] = offset;
++        lengths[count++] = kAlignedMergeSegment;
++        offset += kAlignedMergeSegment * kMergeRecordWords;
++        length -= kAlignedMergeSegment;
++    }
++    offsets[count] = offset;
++    lengths[count] = static_cast<uint16_t>(length);
++    return count + 1U;
++}
++
++// Called for two nonempty, disjoint intermediate lists in the same merge bank.
++// The caller's packet limit ensures that at most four segments are needed.
++__aicore__ inline uint32_t PrepareFinalMergeSources(uint32_t (&offsets)[4], uint16_t (&lengths)[4])
++{
++    // 4095 is a 12-bit mask, so one comparison detects an oversize source.
++    if ((lengths[0] | lengths[1]) <= kMaxHardwareMergeSource) {
++        offsets[2] = offsets[3] = offsets[0];
++        return 2U;
++    }
++    // Save the right list before the left list expands into its array entry.
++    const uint32_t rightOffset = offsets[1];
++    const uint32_t rightLength = lengths[1];
++    const uint32_t leftCount = AppendMergeSegments(offsets[0], lengths[0], 0U, offsets, lengths);
++    const uint32_t count = AppendMergeSegments(rightOffset, rightLength, leftCount, offsets, lengths);
++    if (count == 3U) {
++        offsets[3] = offsets[0];
++        lengths[3] = 0U;
++    }
++    return count;
++}
++
++} // namespace sparse_plan::wide_pair
++#endif
+diff --git a/attention/sparse_kv_plan/op_kernel/sparse_kv_plan_wide_team.h b/attention/sparse_kv_plan/op_kernel/sparse_kv_plan_wide_team.h
+index 9a156f10ba8c5bc24a06e3ea5d444972dd374336..1e5eb370048b56f3d5965f7f605fb121a3342d5d 100644
+--- a/attention/sparse_kv_plan/op_kernel/sparse_kv_plan_wide_team.h
++++ b/attention/sparse_kv_plan/op_kernel/sparse_kv_plan_wide_team.h
+@@ -7,0 +8,2 @@
++#include "sparse_kv_plan_merge_sources.h"
++
+@@ -428,32 +429,0 @@ __simt_vf__ __aicore__ LAUNCH_BOUND(kPlanThreads) inline void CommitRange(__ubuf
+-namespace sparse_plan::wide_pair {
+-constexpr uint32_t kMaxHardwareMergeSource = 4095U;
+-
+-// The two intermediate lists are sorted by descending score. Scatter each
+-// record at its rank in the combined list, preferring the left list on ties.
+-__simt_vf__ __aicore__ LAUNCH_BOUND(kPlanThreads) inline void MergeOversizedLists(
+-    __ubuf__ int32_t *output, const __ubuf__ int32_t *left, const __ubuf__ int32_t *right,
+-    uint32_t leftCount, uint32_t rightCount)
+-{
+-    for (uint32_t i = threadIdx.x; i < leftCount + rightCount; i += kPlanThreads) {
+-        const bool fromLeft = i < leftCount;
+-        const uint32_t index = fromLeft ? i : i - leftCount;
+-        const auto *source = fromLeft ? left : right;
+-        const auto *other = fromLeft ? right : left;
+-        const auto *scores = reinterpret_cast<const __ubuf__ float *>(other);
+-        const float score = reinterpret_cast<const __ubuf__ float *>(source)[2U * index];
+-        uint32_t lo = 0U, hi = fromLeft ? rightCount : leftCount;
+-        while (lo < hi) {
+-            const uint32_t mid = lo + (hi - lo) / 2U;
+-            if (scores[2U * mid] > score || (!fromLeft && scores[2U * mid] == score)) {
+-                lo = mid + 1U;
+-            } else {
+-                hi = mid;
+-            }
+-        }
+-        const uint32_t rank = index + lo;
+-        output[2U * rank] = source[2U * index];
+-        output[2U * rank + 1U] = source[2U * index + 1U];
+-    }
+-}
+-} // namespace sparse_plan::wide_pair
+-
+@@ -464,0 +435,3 @@ constexpr uint32_t kPacketRecords = 10240U;
++// A list needs at most three segments. If it needs three, its peer fits in one.
++static_assert(4U * kWideTopK <= kMaxRecordsInTwoSegments + kAlignedMergeSegment);
++static_assert(kPacketRecords <= kMaxRecordsInTwoSegments + 1U + kMaxHardwareMergeSource);
+@@ -638,9 +611,2 @@ __aicore__ inline void MergeRange(AscendC::TPipe &pipe, AscendC::LocalTensor<int
+-            if (finalLengths[0] > kMaxHardwareMergeSource || finalLengths[1] > kMaxHardwareMergeSource) {
+-                asc_vf_call<MergeOversizedLists>(dim3(kPlanThreads), scan + kPacketA, scan + finalInputs[0],
+-                                                scan + finalInputs[1], finalLengths[0], finalLengths[1]);
+-                WaitForVector(pipe);
+-                PublishScalarToVector(pipe);
+-            } else {
+-                finalInputs[2] = finalInputs[3] = finalInputs[0];
+-                MergeLists(pipe, data, kPacketA, finalInputs, finalLengths, finalCount);
+-            }
++            const uint32_t sources = PrepareFinalMergeSources(finalInputs, finalLengths);
++            MergeLists(pipe, data, kPacketA, finalInputs, finalLengths, sources);
+@@ -673,0 +640,3 @@ constexpr uint32_t kPacketRecords = 7168U;
++// At most one list can exceed the hardware limit, and it fits in two segments.
++static_assert(kPacketRecords <= 2U * kMaxHardwareMergeSource + 1U);
++static_assert(kPacketRecords <= kMaxRecordsInTwoSegments);
+@@ -949,10 +918,2 @@ __aicore__ inline void MergeRange(AscendC::TPipe &pipe, AscendC::LocalTensor<int
+-            if (finalLengths[0] > kMaxHardwareMergeSource || finalLengths[1] > kMaxHardwareMergeSource) {
+-                // Complete the vector writes to bank B before the SIMT merge reads it.
+-                WaitForVector(pipe);
+-                PublishScalarToVector(pipe);
+-                asc_vf_call<MergeOversizedLists>(dim3(kPlanThreads), scan + kPacketA, scan + finalInputs[0],
+-                                                scan + finalInputs[1], finalLengths[0], finalLengths[1]);
+-            } else {
+-                finalInputs[2] = finalInputs[3] = finalInputs[0];
+-                MergeLists(pipe, data, kPacketA, finalInputs, finalLengths, finalCount);
+-            }
++            const uint32_t sources = PrepareFinalMergeSources(finalInputs, finalLengths);
++            MergeLists(pipe, data, kPacketA, finalInputs, finalLengths, sources);
+diff --git a/attention/sparse_kv_plan/tests/check_wide_merge_sources.cpp b/attention/sparse_kv_plan/tests/check_wide_merge_sources.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..024748099b730b22d0fb9975cdd065a1a98add4c
+--- /dev/null
++++ b/attention/sparse_kv_plan/tests/check_wide_merge_sources.cpp
+@@ -0,0 +1,108 @@
++// SPDX-License-Identifier: Apache-2.0
++#define __aicore__
++#include "../op_kernel/sparse_kv_plan_merge_sources.h"
++#undef __aicore__
++
++#include <algorithm>
++#include <cassert>
++#include <iterator>
++#include <vector>
++
++using sparse_plan::wide_pair::PrepareFinalMergeSources;
++
++constexpr uint32_t kLeftOffset = 32U;
++
++uint32_t RightOffset(uint32_t leftLength)
++{
++    return kLeftOffset + 2U * ((leftLength + 3U) & ~3U);
++}
++
++void CheckLengths(uint32_t leftLength, uint32_t rightLength, uint32_t maxSources)
++{
++    const uint32_t rightOffset = RightOffset(leftLength);
++    uint32_t offsets[4] = {kLeftOffset, rightOffset, 0U, 0U};
++    uint16_t lengths[4] = {static_cast<uint16_t>(leftLength), static_cast<uint16_t>(rightLength), 0U, 0U};
++    const uint32_t count = PrepareFinalMergeSources(offsets, lengths);
++
++    assert(count >= 2U && count <= maxSources);
++    if (leftLength <= 4095U && rightLength <= 4095U) {
++        assert(count == 2U);
++    } else {
++        assert(count >= 3U);
++    }
++    uint32_t expectedOffset = kLeftOffset;
++    uint32_t remaining = leftLength;
++    for (uint32_t i = 0; i < count; ++i) {
++        assert(offsets[i] == expectedOffset && offsets[i] % 8U == 0U);
++        assert(lengths[i] > 0U && lengths[i] <= 4095U && lengths[i] <= remaining);
++        remaining -= lengths[i];
++        expectedOffset += 2U * lengths[i];
++        if (remaining == 0U && expectedOffset <= rightOffset) {
++            expectedOffset = rightOffset;
++            remaining = rightLength;
++        }
++    }
++    assert(remaining == 0U && expectedOffset == rightOffset + 2U * rightLength);
++    for (uint32_t i = count; i < 4U; ++i) {
++        assert(offsets[i] == offsets[0] && lengths[i] == 0U);
++    }
++}
++
++void CheckRecordMapping(uint32_t leftLength, uint32_t rightLength)
++{
++    struct Record {
++        uint32_t token;
++        uint32_t position;
++        bool operator==(const Record &other) const
++        {
++            return token == other.token && position == other.position;
++        }
++    };
++    const auto lessToken = [](const Record &a, const Record &b) { return a.token < b.token; };
++    const uint32_t rightOffset = RightOffset(leftLength);
++    uint32_t offsets[4] = {kLeftOffset, rightOffset, 0U, 0U};
++    uint16_t lengths[4] = {static_cast<uint16_t>(leftLength), static_cast<uint16_t>(rightLength), 0U, 0U};
++    std::vector<Record> bank(rightOffset / 2U + rightLength);
++    const auto left = bank.begin() + kLeftOffset / 2U;
++    const auto right = bank.begin() + rightOffset / 2U;
++    for (uint32_t i = 0; i < leftLength; ++i) {
++        left[i] = {i / 7U, i};
++    }
++    for (uint32_t i = 0; i < rightLength; ++i) {
++        right[i] = {i / 7U, leftLength + i};
++    }
++    std::vector<Record> expected;
++    std::merge(left, left + leftLength, right, right + rightLength, std::back_inserter(expected), lessToken);
++
++    const uint32_t count = PrepareFinalMergeSources(offsets, lengths);
++    std::vector<Record> actual;
++    for (uint32_t i = 0; i < count; ++i) {
++        const auto segment = bank.begin() + offsets[i] / 2U;
++        const auto size = actual.size();
++        actual.insert(actual.end(), segment, segment + lengths[i]);
++        std::inplace_merge(actual.begin(), actual.begin() + size, actual.end(), lessToken);
++    }
++    assert(actual == expected);
++}
++
++int main()
++{
++    // Ignoring round-up padding makes this a superset of actual packets.
++    for (uint32_t left = 1U; left < 7168U; ++left) {
++        for (uint32_t right = 1U; right <= 7168U - left; ++right) {
++            CheckLengths(left, right, 3U);
++        }
++    }
++    for (uint32_t left = 1U; left <= 8192U; ++left) {
++        for (uint32_t right = 1U; right <= std::min(8192U, 10240U - left); ++right) {
++            CheckLengths(left, right, 4U);
++        }
++    }
++    CheckRecordMapping(4095U, 400U);
++    CheckRecordMapping(4096U, 400U);
++    CheckRecordMapping(5200U, 400U);
++    CheckRecordMapping(400U, 5200U);
++    CheckRecordMapping(5120U, 5120U);
++    CheckRecordMapping(8192U, 2048U);
++    CheckRecordMapping(2048U, 8192U);
++}
