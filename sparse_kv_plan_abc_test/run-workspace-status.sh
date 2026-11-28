@@ -62,6 +62,9 @@ build_vendor() (
     done
     [[ $(git -C "$source_dir" write-tree) == "$expected_tree" ]] || fail "$role 源码树不匹配"
     git -C "$source_dir" apply --index "$here/abc-explicit-tiling-key-zero.patch"
+    local status_kernel=attention/sparse_kv_plan/op_kernel/sparse_kv_plan.cpp
+    "$python" "$here/apply-workspace-status-dcache.py" "$source_dir/$status_kernel" "$role"
+    git -C "$source_dir" add "$status_kernel"
     printf '%s_base_tree=%s\n%s_build_tree=%s\n' "$role" "$expected_tree" "$role" \
         "$(git -C "$source_dir" write-tree)" >> "$out/source-identity.txt"
 

@@ -9,7 +9,7 @@ DEVICE=0 bash sparse_kv_plan_abc_test/run-workspace-status.sh \
   /workspace/tmp/abc-validation.YO793j/hardware-comparison.Qd654R
 ```
 
-脚本复用上次硬件归并对照的源码和构建依赖，以相同的显式 `TILING_KEY_IS(0)` 分派构建硬件归并基线和状态修复版 `59a3e8fb`。两版分别安装在本次运行目录下，默认沿用上次的 CANN 和 Python 设置。
+脚本复用上次硬件归并对照的源码和构建依赖，用相同的显式 `TILING_KEY_IS(0)` 分派和逐字绕过 DCache 的状态写回，构建硬件归并基线和状态修复版 `59a3e8fb`。两版分别安装在本次运行目录下，默认沿用上次的 CANN 和 Python 设置。
 
 - 固定总行数并复用同一块 `plan_workspace`。第 1 行（下标从 0 开始）在 MTP0 是组首行，切到 MTP1 后是跟随行。专项测试覆盖直接预置 `-1` 和真实 MTP0 拒绝写入 `-1` 两条用例。
 - 修复前预期复现跟随行残留 `-1`，修复后所有状态行应恢复到 `INT32_MAX`。两版的有效调用均校验 CPU 参考输出，检查 workspace 保护区。MTP1 的 batch 1／33 分别覆盖 56／64 AIV 环境下的协作和单 AIV 分派。
