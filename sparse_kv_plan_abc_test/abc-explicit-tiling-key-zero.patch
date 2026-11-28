@@ -1,0 +1,12 @@
+diff --git a/attention/sparse_kv_plan/op_kernel/sparse_kv_plan.cpp b/attention/sparse_kv_plan/op_kernel/sparse_kv_plan.cpp
+--- a/attention/sparse_kv_plan/op_kernel/sparse_kv_plan.cpp
++++ b/attention/sparse_kv_plan/op_kernel/sparse_kv_plan.cpp
+@@ -1279,7 +1279,7 @@
+                                          activeRows, lastReqIds, slotToToken, lruSlots, currentSlots, missCount,
+                                          missTokens, missSlots, compactWorkspace, rowModes, residentRows,
+                                          residentBlockTable, tiling);
+-    } else {
++    } else if (TILING_KEY_IS(0)) {
+         sparse_plan::RunOrderedPlan<false>(reqIds, topkIndices, stablePrefixLens, visibleSeqLens, tokenToReq,
+                                           activeRows, lastReqIds, slotToToken, lruSlots, currentSlots, missCount,
+                                           missTokens, missSlots, compactWorkspace, rowModes, residentRows,

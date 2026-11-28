@@ -16,9 +16,7 @@ fail() {
 
 previous=$(realpath "$1")
 root=$(dirname "$previous")
-before="$previous/install/vendors/sparsekvabchw_transformer"
 cache=$(realpath "${CANN_3RD_LIB_PATH:-$previous/third_party}")
-[[ -r "$before/op_api/lib/libcust_opapi.so" ]] || fail "找不到上次安装的硬件归并版：$before"
 [[ $(git -C "$previous/source" write-tree) == "$before_tree" ]] || fail "上次的硬件归并源码树不匹配"
 [[ -r "$cache/cann-cmake/function/prepare.cmake" ]] || fail "找不到上次构建的依赖缓存：$cache"
 
@@ -47,28 +45,41 @@ out="$work/results"
 mkdir -p "$out"/{before,after,tmp} "$work/third_party"
 export TMPDIR="$out/tmp"
 printf '运行目录：%s\n' "$work"
-git -C "$previous/source" worktree add --detach "$work/source" "$base"
-for patch in abc-three-fixes abc-hardware-merge abc-workspace-status; do
-    git -C "$work/source" apply --index --unidiff-zero "$here/$patch.patch"
-done
-[[ $(git -C "$work/source" write-tree) == "$after_tree" ]] || fail '修复版源码树不匹配'
-printf 'before_tree=%s\nafter_tree=%s\n' "$before_tree" "$after_tree" > "$out/source-identity.txt"
-
-# The previous hardware run already prepared all of the packaging dependencies.
+# Reuse the previous build cache, including the verified packaging dependencies.
 cp -a --reflink=auto "$cache/." "$work/third_party/"
-(
-    cd "$work/source"
-    GIT_ALLOW_PROTOCOL=file bash build.sh --pkg --soc="${SOC:-ascend950}" --ops=sparse_kv_plan \
-        --vendor_name=sparsekvabcstatus --cann_3rd_lib_path="$work/third_party"
-    shopt -s nullglob
-    packages=(build_out/cann-ops-transformer-sparsekvabcstatus*.run)
-    [[ ${#packages[@]} == 1 ]] || fail '没有找到唯一的修复版安装包'
-    sha256sum "${packages[0]}" > "$out/after/package.sha256"
-    mkdir -p "$work/install"
-    bash "${packages[0]}" --install-path="$work/install"
-) 2>&1 | tee "$work/build.log"
+: > "$out/source-identity.txt"
 
-after="$work/install/vendors/sparsekvabcstatus_transformer"
+build_vendor() (
+    local role=$1 name=$2 expected_tree=$3
+    local source_dir="$work/source-$role" install_dir="$work/install-$role" patch
+    local -a patches=(abc-three-fixes abc-hardware-merge)
+    if [[ $role == after ]]; then
+        patches+=(abc-workspace-status)
+    fi
+    git -C "$previous/source" worktree add --detach "$source_dir" "$base"
+    for patch in "${patches[@]}"; do
+        git -C "$source_dir" apply --index --unidiff-zero "$here/$patch.patch"
+    done
+    [[ $(git -C "$source_dir" write-tree) == "$expected_tree" ]] || fail "$role 源码树不匹配"
+    git -C "$source_dir" apply --index "$here/abc-explicit-tiling-key-zero.patch"
+    printf '%s_base_tree=%s\n%s_build_tree=%s\n' "$role" "$expected_tree" "$role" \
+        "$(git -C "$source_dir" write-tree)" >> "$out/source-identity.txt"
+
+    cd "$source_dir"
+    GIT_ALLOW_PROTOCOL=file bash build.sh --pkg --soc="${SOC:-ascend950}" --ops=sparse_kv_plan \
+        --vendor_name="$name" --cann_3rd_lib_path="$work/third_party"
+    shopt -s nullglob
+    packages=(build_out/cann-ops-transformer-"$name"*.run)
+    [[ ${#packages[@]} == 1 ]] || fail "没有找到唯一的 $role 安装包"
+    sha256sum "${packages[0]}" > "$out/$role/package.sha256"
+    mkdir -p "$install_dir"
+    bash "${packages[0]}" --install-path="$install_dir"
+)
+
+build_vendor before sparsekvabcstatusbefore "$before_tree" 2>&1 | tee "$work/build-before.log"
+build_vendor after sparsekvabcstatus "$after_tree" 2>&1 | tee "$work/build-after.log"
+before="$work/install-before/vendors/sparsekvabcstatusbefore_transformer"
+after="$work/install-after/vendors/sparsekvabcstatus_transformer"
 for role in before after; do
     vendor=${!role}
     [[ -r "$vendor/op_api/lib/libcust_opapi.so" ]] || fail "找不到 vendor：$vendor"

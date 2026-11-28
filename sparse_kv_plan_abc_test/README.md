@@ -9,11 +9,11 @@ DEVICE=0 bash sparse_kv_plan_abc_test/run-workspace-status.sh \
   /workspace/tmp/abc-validation.YO793j/hardware-comparison.Qd654R
 ```
 
-脚本复用上次硬件归并对照的算子安装和构建依赖，只编译状态修复版 `59a3e8fb`。上次的安装路径与源码布局沿用 `run-hardware.sh` 的输出。默认沿用上次的 CANN 和 Python 设置。
+脚本复用上次硬件归并对照的源码和构建依赖，以相同的显式 `TILING_KEY_IS(0)` 分派构建硬件归并基线和状态修复版 `59a3e8fb`。两版分别安装在本次运行目录下，默认沿用上次的 CANN 和 Python 设置。
 
 - 固定总行数并复用同一块 `plan_workspace`。第 1 行（下标从 0 开始）在 MTP0 是组首行，切到 MTP1 后是跟随行。专项测试覆盖直接预置 `-1` 和真实 MTP0 拒绝写入 `-1` 两条用例。
 - 修复前预期复现跟随行残留 `-1`，修复后所有状态行应恢复到 `INT32_MAX`。两版的有效调用均校验 CPU 参考输出，检查 workspace 保护区。MTP1 的 batch 1／33 分别覆盖 56／64 AIV 环境下的协作和单 AIV 分派。
-- 成功标记为 `WORKSPACE_STATUS_REGRESSION_PASSED`。结果目录为脚本打印的 `workspace-status.XXXXXX`，其中包含构建日志和 `results/{before,after}/status.log`。
+- 成功标记为 `WORKSPACE_STATUS_REGRESSION_PASSED`。结果目录为脚本打印的 `workspace-status.XXXXXX`，其中包含 `build-before.log`、`build-after.log` 和 `results/{before,after}/status.log`。
 - 需要同时比较常规性能时，设置 `PERF=1`。同场采集两版 MTP3／7 冷热工况，默认 batch 14、预热 5 次、采样 20 次，生成 `results/report.md`。
 
 ## 复用上次构建，追加硬件归并对照
